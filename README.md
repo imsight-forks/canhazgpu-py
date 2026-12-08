@@ -1,36 +1,82 @@
 # canhazgpu-py
 
-A Python CLI and host service for cooperative GPU reservations on shared development hosts. Keep a card for a fixed duration, run an interactive job with selected GPUs, or inspect the pool from the terminal or dashboard.
+Reserve GPUs on a shared Linux host, run commands with the granted devices, and inspect availability and usage from the terminal or a web dashboard. The Python package provides both the `canhazgpu` and `chg` commands.
 
-The package targets PyPI and requires Python 3.12 or newer. The development environment uses Pixi with Python 3.14 on x86-64 and ARM64 Linux.
+## Install and start a pool
 
-## Install and start
-
-Install the published distribution with `uv tool install canhazgpu-py`. It provides both `canhazgpu` and `chg`, along with the host service and dashboard.
+Install from PyPI on Linux with Python 3.12 or newer. For an NVIDIA pool, the host needs working drivers and `nvidia-smi` on PATH. AMD hosts use `amd-smi` with `--provider amd`. For a CPU-only trial, use `--provider fake`.
 
 ```bash
-canhazgpu service start
-canhazgpu admin --gpus 8 --provider nvidia
-canhazgpu status
-canhazgpu run --gpus 1 -- python my_workload.py
+uv tool install canhazgpu-py
+canhazgpu --version
 ```
 
-Use the host's device count and provision the state and socket directories for the service account. The service uses SQLite by default. Operators can set up a pool entirely with command options. Existing Go deployments can start the service against their Redis database after draining running and queued jobs. [Service setup](docs/service.md) · [Configuration](docs/configuration.md) · [Redis cutover](docs/redis-compatibility.md)
-
-Use `canhazgpu queue` to inspect waiters, `canhazgpu report` for usage, and `canhazgpu web` for the dashboard. [Reservation behavior](docs/reservations.md) · [Dashboard and remote monitoring](docs/dashboard.md)
-
-## Develop and build
+Start the bundled service once per pool under the operator's account. This example sets up a private pool in a writable directory. Replace `2` with the host's GPU count, or keep it to simulate two GPUs with the fake provider.
 
 ```bash
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/canhazgpu"
+install -d -m 700 "$state_dir"
+canhazgpu service start \
+  --socket "$state_dir/control.sock" \
+  --db-path "$state_dir/state.sqlite3"
+canhazgpu admin --gpus 2 --provider nvidia
+canhazgpu status --summary
+```
+
+The service uses SQLite by default and saves its startup settings. The same account can run client commands without repeating the socket flag. Use `canhazgpu service status`, `canhazgpu service restart`, and `canhazgpu service stop` to manage it. Reservations and usage history persist across restarts.
+
+## Run workloads and reserve GPUs
+
+Run your workload with a GPU granted by the service. `run` sets `CUDA_VISIBLE_DEVICES`, keeps the reservation until the command exits, and returns the command's exit status. The example waits up to 30 seconds for a GPU and limits the workload to one hour.
+
+```bash
+canhazgpu run --gpus 1 --wait 30s --timeout 1h -- python train.py
+```
+
+Use `reserve` for a timed hold while you run commands independently. Set `CUDA_VISIBLE_DEVICES` when launching a workload against a manual hold.
+
+```bash
+canhazgpu reserve --gpu-ids 0 --duration 30m
+canhazgpu release --gpu-ids 0
+canhazgpu queue
+canhazgpu report --days 7
+```
+
+Both `run` and `reserve` accept `--gpus N` or `--gpu-ids 0,1` and wait for capacity by default. Pass `--nonblock` to fail immediately when the requested GPUs are busy. Use `canhazgpu --help` or a subcommand's `--help` for the full options. [Command reference](https://github.com/imsight-forks/canhazgpu-py/blob/main/docs/commands.md)
+
+## View the dashboard
+
+Run the dashboard in another terminal, then open <http://127.0.0.1:8080>. Add `--demo` to see simulated data without starting a pool.
+
+```bash
+canhazgpu web --host 127.0.0.1 --port 8080
+```
+
+To view a remote peer, run `canhazgpu status --remote gpu-host`, where `gpu-host` is an SSH destination with `canhazgpu` installed. Add `--remote-host gpu-host` to the `web` command to include that peer in the dashboard. [Dashboard and remote monitoring](https://github.com/imsight-forks/canhazgpu-py/blob/main/docs/dashboard.md)
+
+## Share a pool
+
+For a team, have a designated operator start the service with `--socket` pointing to a shared path and `--group` set to the team’s Linux group. The service account needs write access to the socket directory and the database directory. Group members need permission to traverse the socket directory. Each caller can select the pool with `--socket` or set `CANHAZGPU_SOCKET` to its path.
+
+Flags take precedence over environment variables, then optional YAML, TOML, or JSON configuration, then built-in defaults. Select a file with `--config PATH` or `CANHAZGPU_CONFIG`. [Service setup](https://github.com/imsight-forks/canhazgpu-py/blob/main/docs/service.md) · [Configuration reference](https://github.com/imsight-forks/canhazgpu-py/blob/main/docs/configuration.md)
+
+To migrate a Go deployment that already uses Redis, install with `uv tool install 'canhazgpu-py[redis]'`. Drain Go workloads and waiters, then stop Go clients and observers for the pool. Start the Python service with `--backend redis --redis-host HOST --redis-port PORT --redis-db DB` and your socket settings. Verify the existing pool with `canhazgpu status` and `canhazgpu report` before resuming workloads. [Redis cutover and rollback](https://github.com/imsight-forks/canhazgpu-py/blob/main/docs/redis-compatibility.md)
+
+## Build from source
+
+The locked Pixi environment uses Python 3.14 on x86-64 and ARM64 Linux.
+
+```bash
+git clone https://github.com/imsight-forks/canhazgpu-py.git
+cd canhazgpu-py
 pixi install --locked
-pixi run canhazgpu --help
-pixi run canhazgpu --version
-pixi run test
-pixi run build
+pixi run --locked canhazgpu --version
+pixi run --locked test
+pixi run --locked build
 ```
 
-The build writes a source distribution and a wheel to `dist/`.
+The build writes a source distribution and a wheel to `dist/`. A published GitHub Release with a `python-v<version>` tag builds from the tagged commit and uploads both files to PyPI. The tag version must match `pyproject.toml`. The PyPI Trusted Publisher uses the `publish.yml` workflow in this repository and the `pypi` GitHub environment. [Changelog](https://github.com/imsight-forks/canhazgpu-py/blob/main/CHANGELOG.md)
 
 ## Origin
 
-The project builds on the design of Russell Bryant's canhazgpu and uses the Apache 2.0 license. The Go implementation is preserved on `org/main`. [Upstream project](https://github.com/russellb/canhazgpu) · [Go implementation](https://github.com/imsight-forks/canhazgpu-py/tree/org/main) · [License](LICENSE)
+The Python port builds on the design of Russell Bryant's canhazgpu and uses the Apache 2.0 license. The Go implementation is available on `org/main`. [Upstream project](https://github.com/russellb/canhazgpu) · [Go implementation](https://github.com/imsight-forks/canhazgpu-py/tree/org/main) · [License](https://github.com/imsight-forks/canhazgpu-py/blob/main/LICENSE)
