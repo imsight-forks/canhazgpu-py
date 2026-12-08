@@ -1,0 +1,300 @@
+"""Exercise the dashboard and status clients without real GPUs or an SSH host."""
+
+import json
+from datetime import UTC, datetime
+from subprocess import CompletedProcess
+from typing import Any, TypedDict
+
+import pytest
+
+from canhazgpu.dashboard import create_app
+from canhazgpu.presentation import queue_output, report_output, status_output
+from canhazgpu.projections import DeviceStatus, QueueSnapshot, ReportSnapshot
+from canhazgpu.service import ServiceUnavailable
+
+_NOW = 1_800_000_000.0
+_EMPTY_QUEUE: QueueSnapshot = {
+    "entries": None,
+    "total_waiting": 0,
+    "total_gpus_requested": 0,
+    "total_gpus_allocated": 0,
+}
+
+
+class _StatusOptions(TypedDict):
+    remote_hosts: tuple[str, ...]
+    remote: str
+    summary: bool
+    json_output: bool
+    no_color: bool
+    threshold: int | None
+
+
+@pytest.fixture
+def devices() -> list[DeviceStatus]:
+    return [
+        {"gpu_id": 0, "status": "AVAILABLE", "gpu_model": "RTX 3090"},
+        {
+            "gpu_id": 1,
+            "status": "IN_USE",
+            "reservation_type": "run",
+            "user": "alice",
+            "duration": 3600,
+            "last_heartbeat": _NOW - 1800,
+            "validation_info": "[validated: 2048MB, 1 processes]",
+            "gpu_model": "RTX 3090",
+            "provider": "NVIDIA",
+            "note": "training",
+            "model_info": {"model": "sample/model"},
+        },
+    ]
+
+
+@pytest.fixture
+def stub_ssh(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
+
+    def run(arguments: list[str], **parameters: Any) -> CompletedProcess[str]:
+        assert arguments[0] == "ssh"
+        assert arguments[-3] == "--"
+        assert parameters["timeout"] == 15
+        host, command = arguments[-2:]
+        calls.append((host, command))
+        if host == "offline":
+            return CompletedProcess(arguments, 255, "", "Connection refused")
+        if command == "canhazgpu status --json":
+            return CompletedProcess(
+                arguments,
+                0,
+                json.dumps(
+                    [{"gpu_id": 0, "status": "AVAILABLE", "gpu_model": "RTX 3090"}]
+                ),
+                "",
+            )
+        if command.startswith("canhazgpu report --json --days "):
+            days = int(command.rsplit(" ", 1)[1])
+            return CompletedProcess(
+                arguments,
+                0,
+                json.dumps(
+                    {
+                        "users": None,
+                        "total_gpu_hours": 0,
+                        "total_reservations": 0,
+                        "unique_users": 0,
+                        "start_date": "2026-01-01",
+                        "end_date": "2026-01-02",
+                        "days": days,
+                    }
+                ),
+                "",
+            )
+        raise AssertionError(command)
+
+    monkeypatch.setattr("canhazgpu.remote.subprocess.run", run)
+    return calls
+
+
+def test_status_shapes_and_failed_peer(
+    devices: list[DeviceStatus], stub_ssh: list[tuple[str, str]]
+) -> None:
+    def local(operation: str, **kwargs: object) -> object:
+        assert operation == "status"
+        assert kwargs == {"threshold": 1024}
+        return devices
+
+    options: _StatusOptions = {
+        "remote_hosts": ("working", "offline"),
+        "remote": "",
+        "summary": False,
+        "json_output": True,
+        "no_color": True,
+        "threshold": 1024,
+    }
+    single = json.loads(status_output(local, all_hosts=False, **options))
+    assert single[0] == {
+        "gpu_id": 0,
+        "status": "AVAILABLE",
+        "gpu_model": "RTX 3090",
+        "details": "never used",
+    }
+    assert single[1]["duration"] == "1h 0m 0s"
+    assert single[1]["type"] == "RUN"
+    assert single[1]["model"] == {"model": "sample/model"}
+    assert single[1]["validation"] == "2048MB, 1 processes"
+
+    all_hosts = json.loads(status_output(local, all_hosts=True, **options))
+    assert all_hosts["localhost"][1]["Duration"] == 3_600_000_000_000
+    assert all_hosts["localhost"][1]["ReservationType"] == "run"
+    assert all_hosts["localhost"][0]["ExpiryTime"] == "0001-01-01T00:00:00Z"
+    assert all_hosts["localhost"][0]["UnreservedUsers"] is None
+    assert all_hosts["working"][0]["GPUID"] == 0
+    assert "Connection refused" in all_hosts["offline"]["error"]
+    assert ("working", "canhazgpu status --json") in stub_ssh
+
+    options["summary"] = True
+    options["json_output"] = False
+    table = status_output(local, all_hosts=True, **options)
+    assert "GPU MODELS" in table
+    assert "RTX 3090" in table
+    assert "ERROR: ssh to offline" in table
+    assert "\x1b[" not in table
+
+
+def test_dashboard_live_shapes(
+    devices: list[DeviceStatus], stub_ssh: list[tuple[str, str]]
+) -> None:
+    request_log: list[tuple[str, dict[str, object]]] = []
+    queued_at = datetime.fromtimestamp(_NOW, UTC).isoformat().replace("+00:00", "Z")
+    queue: QueueSnapshot = {
+        "entries": [
+            {
+                "id": "q-1",
+                "user": "bob",
+                "actual_user": "operator",
+                "requested_count": 2,
+                "requested_ids": [0, 1],
+                "allocated_gpus": [0],
+                "reservation_type": "manual",
+                "expiry_duration": 60_000_000_000,
+                "enqueue_time": queued_at,
+                "last_heartbeat": queued_at,
+            }
+        ],
+        "total_waiting": 1,
+        "total_gpus_requested": 2,
+        "total_gpus_allocated": 1,
+    }
+
+    def local(operation: str, **kwargs: object) -> object:
+        request_log.append((operation, kwargs))
+        match operation:
+            case "health":
+                return {"running": True}
+            case "status":
+                return devices
+            case "queue":
+                return queue
+            case "report":
+                return {"devices": devices, "history": [], "now": _NOW, **kwargs}
+        raise AssertionError(operation)
+
+    client = create_app(
+        local,
+        remote_hosts=("working", "offline"),
+        threshold=1024,
+    ).test_client()
+    home = client.get("/")
+    assert home.status_code == 200
+    assert b"canhazgpu Dashboard" in home.data
+    assert b'data-multi-host="true"' in home.data
+    for name in ("dashboard.css", "dashboard.js"):
+        assert client.get(f"/static/{name}").status_code == 200
+
+    status = client.get("/api/status").get_json()
+    assert status[1]["reservation_type"] == "run"
+    assert status[1]["duration"] == 3_600_000_000_000
+    assert "duration" not in status[0]
+    assert "expiry_time" not in status[0]
+    assert "type" not in status[1]
+    assert status[1]["model_info"] == {"model": "sample/model"}
+    assert ("status", {"threshold": 1024}) in request_log
+
+    assert client.get("/api/hosts").get_json() == [
+        {"is_local": True, "name": "localhost"},
+        {"is_local": False, "name": "working"},
+        {"is_local": False, "name": "offline"},
+    ]
+    summaries = client.get("/api/hosts/status").get_json()
+    assert summaries[0]["summary"] == {
+        "total": 2,
+        "available": 1,
+        "in_use": 1,
+        "gpu_models": "RTX 3090",
+    }
+    assert "error" in summaries[2]
+    selected = client.get("/api/hosts/status?host=working").get_json()
+    assert selected == {
+        "host": "working",
+        "statuses": [{"gpu_id": 0, "status": "AVAILABLE", "gpu_model": "RTX 3090"}],
+    }
+    assert not any(host == "outside-config" for host, _ in stub_ssh)
+    assert "error" in client.get("/api/hosts/status?host=outside-config").get_json()
+    assert client.get("/api/report?host=outside-config").status_code == 400
+    assert not any(host == "outside-config" for host, _ in stub_ssh)
+
+    report = client.get("/api/report?days=-4").get_json()
+    assert report["days"] == 30
+    assert report["total_gpu_hours"] == 1
+    assert client.get("/api/report?host=working&days=7").get_json()["days"] == 7
+    assert client.get("/api/report?host=offline").status_code == 500
+
+    http_queue = client.get("/api/queue").get_json()
+    projected = http_queue["entries"][0]
+    assert projected["allocated_count"] == 1
+    assert projected["requested_ids"] == [0, 1]
+    assert set(projected).isdisjoint(
+        {"actual_user", "last_heartbeat", "expiry_duration", "note"}
+    )
+    assert "wait_time_seconds" in projected
+    assert json.loads(queue_output(queue, json_output=True)) == queue
+
+
+def test_cli_report_reference_active_run_accounting(
+    devices: list[DeviceStatus],
+) -> None:
+    snapshot: ReportSnapshot = {
+        "history": [],
+        "devices": devices,
+        "now": _NOW,
+        "days": 2,
+    }
+    report = json.loads(report_output(snapshot, json_output=True))
+    assert report["total_gpu_hours"] == 0.5
+    assert report["total_reservations"] == 1
+    assert report["users"][0]["name"] == "alice"
+    assert report["users"][0]["run_count"] == 1
+    assert "GPU Reservation Report" in report_output(snapshot, json_output=False)
+    assert json.loads(queue_output(_EMPTY_QUEUE, json_output=True))["entries"] is None
+
+
+def test_remote_only_mode(stub_ssh: list[tuple[str, str]]) -> None:
+    def unavailable(operation: str, **kwargs: object) -> object:
+        raise ServiceUnavailable("test service unavailable")
+
+    client = create_app(unavailable, remote_hosts=("working",)).test_client()
+    assert client.get("/api/hosts").get_json() == [
+        {"name": "working", "is_local": False}
+    ]
+    assert client.get("/api/hosts/status").get_json()[0]["host"] == "working"
+    for route in ("/api/status", "/api/queue", "/api/report"):
+        assert client.get(route).status_code == 503
+    result = json.loads(
+        status_output(
+            unavailable,
+            remote_hosts=("working",),
+            remote="",
+            all_hosts=True,
+            summary=False,
+            json_output=True,
+            no_color=True,
+            threshold=None,
+        )
+    )
+    assert list(result) == ["working"]
+    assert ("working", "canhazgpu status --json") in stub_ssh
+
+
+def test_demo_runs_without_service_or_ssh(stub_ssh: list[tuple[str, str]]) -> None:
+    def unavailable(operation: str, **kwargs: object) -> object:
+        raise AssertionError(operation)
+
+    client = create_app(
+        unavailable, demo=True, remote_hosts=("simulated",)
+    ).test_client()
+    assert b"(DEMO)" in client.get("/").data
+    assert len(client.get("/api/status").get_json()) == 8
+    assert client.get("/api/queue").get_json()["total_waiting"] == 2
+    assert client.get("/api/hosts/status?host=simulated").get_json()["statuses"]
+    assert client.get("/api/report?host=simulated&days=7").get_json()["days"] == 7
+    assert stub_ssh == []

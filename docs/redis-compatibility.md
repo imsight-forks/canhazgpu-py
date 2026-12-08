@@ -1,0 +1,17 @@
+# Reuse a Go deployment's Redis data
+
+Existing Go installations can run the Python service against the same Redis pool. Install the `redis` extra and keep the Redis endpoint active.
+
+```bash
+uv tool install 'canhazgpu-py[redis]'
+canhazgpu service start --backend redis \
+  --redis-host localhost --redis-port 6379 --redis-db 0
+canhazgpu status --json
+canhazgpu report --json
+```
+
+Before cutover, allow Go-managed runs to finish and have waiting requests finish or cancel. Stop invoking Go clients and observers for this pool so the Python service becomes the sole writer. Start the Python service against the existing database, then verify the provider, card count, manual holds, and usage reports before resuming work. The service reads the initialized pool from Redis. On a host operated with several pools over time, manage the correct service launch record explicitly with `--launch-path`.
+
+The Redis backend retains the reference keyspace, timestamp encodings, and usage history. Python grant metadata accompanies records used by Python supervisors. Before rollback, drain Python runs and waiters, stop the Python service, and switch callers back to the pinned Go executable with the original endpoint. Manual holds and usage history carry through this sequence.
+
+The base installation reports the required extra if Redis is selected. An inaccessible configured endpoint fails startup and identifies the endpoint. Legacy connection flags on client requests must match the running Redis-backed service.

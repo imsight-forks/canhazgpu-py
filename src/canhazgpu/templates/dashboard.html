@@ -1,0 +1,103 @@
+<!-- Adapted from russellb/canhazgpu at 38ec623526ee4269847c55837ec5aa097c4e0270 (Apache-2.0). The Python port separates assets and escapes displayed API data. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>canhazgpu Dashboard</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+</head>
+<body data-multi-host="{{ multi_host | tojson }}">
+    <header>
+        <div class="container">
+            <div class="header-content">
+                <div class="header-text">
+                    <h1>canhazgpu Dashboard{% if demo %} (DEMO){% endif %}</h1>
+                    <div class="subtitle">GPU Reservation System Monitor - {{ hostname }}</div>
+                </div>
+                <div class="header-icons">
+                    <button class="theme-toggle" onclick="toggleTheme()" title="Toggle dark/light mode">
+                        <svg id="theme-icon" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                            <path d="M17.75,4.09L15.22,6.03L16.13,9.09L13.5,7.28L10.87,9.09L11.78,6.03L9.25,4.09L12.44,4L13.5,1L14.56,4L17.75,4.09M21.25,11L19.61,12.25L20.2,14.23L18.5,13.06L16.8,14.23L17.39,12.25L15.75,11L17.81,10.95L18.5,9L19.19,10.95L21.25,11M18.97,15.95C19.8,15.87 20.69,17.05 20.16,17.8C19.84,18.25 19.5,18.67 19.08,19.07C15.17,23 8.84,23 4.94,19.07C1.03,15.17 1.03,8.83 4.94,4.93C5.34,4.53 5.76,4.17 6.21,3.85C6.96,3.32 8.14,4.21 8.06,5.04C7.79,7.9 8.75,10.87 10.95,13.06C13.14,15.26 16.1,16.22 18.97,15.95M17.33,17.97C14.5,17.81 11.7,16.64 9.53,14.5C7.36,12.31 6.2,9.5 6.04,6.68C3.23,9.82 3.34,14.4 6.35,17.41C9.37,20.43 14,20.54 17.33,17.97Z"/>
+                        </svg>
+                    </button>
+                    <a href="https://blog.russellbryant.net/canhazgpu/" target="_blank" title="Documentation">
+                        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                            <path d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2M18,20H6V4H13V9H18V20Z"/>
+                        </svg>
+                    </a>
+                    <a href="https://github.com/russellb/canhazgpu" target="_blank" title="GitHub Repository">
+                        <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                            <path d="M12,2A10,10 0 0,0 2,12C2,16.42 4.87,20.17 8.84,21.5C9.34,21.58 9.5,21.27 9.5,21C9.5,20.77 9.5,20.14 9.5,19.31C6.73,19.91 6.14,17.97 6.14,17.97C5.68,16.81 5.03,16.5 5.03,16.5C4.12,15.88 5.1,15.9 5.1,15.9C6.1,15.97 6.63,16.93 6.63,16.93C7.5,18.45 8.97,18 9.54,17.76C9.63,17.11 9.89,16.67 10.17,16.42C7.95,16.17 5.62,15.31 5.62,11.5C5.62,10.39 6,9.5 6.65,8.79C6.55,8.54 6.2,7.5 6.75,6.15C6.75,6.15 7.59,5.88 9.5,7.17C10.29,6.95 11.15,6.84 12,6.84C12.85,6.84 13.71,6.95 14.5,7.17C16.41,5.88 17.25,6.15 17.25,6.15C17.8,7.5 17.45,8.54 17.35,8.79C18,9.5 18.38,10.39 18.38,11.5C18.38,15.32 16.04,16.16 13.81,16.41C14.17,16.72 14.5,17.33 14.5,18.26C14.5,19.6 14.5,20.68 14.5,21C14.5,21.27 14.66,21.59 15.17,21.5C19.14,20.16 22,16.42 22,12A10,10 0 0,0 12,2Z"/>
+                        </svg>
+                    </a>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <div class="container">
+        <!-- Multi-host summary view (shown when remote hosts configured and no host selected) -->
+        <div class="section{% if not multi_host %} hidden{% endif %}" id="hosts-section">
+            <div class="section-header">
+                <h2>Hosts Overview</h2>
+            </div>
+            <div class="controls">
+                <button onclick="refreshHosts()">↻ Refresh All</button>
+                <div class="timestamp" id="hosts-timestamp"></div>
+            </div>
+            <div id="hosts-grid" class="loading">Loading hosts...</div>
+        </div>
+
+        <!-- Single host GPU status view -->
+        <div class="section" id="gpu-section">
+            <div class="section-header">
+                <button class="back-button hidden" id="back-to-hosts" onclick="showHostsView()">
+                    <svg viewBox="0 0 24 24"><path d="M20,11V13H8L13.5,18.5L12.08,19.92L4.16,12L12.08,4.08L13.5,5.5L8,11H20Z"/></svg>
+                    All Hosts
+                </button>
+                <h2 id="gpu-section-title">GPU Status</h2>
+            </div>
+            <div class="controls">
+                <button onclick="refreshStatus()">↻ Refresh</button>
+                <button onclick="toggleExpandAll()" id="expand-all-btn">⤧ Expand All</button>
+                <div class="timestamp" id="status-timestamp"></div>
+            </div>
+            <div id="gpu-status" class="loading">Loading GPU status...</div>
+        </div>
+
+        <!-- Queue Section -->
+        <div class="section{% if multi_host %} hidden{% endif %}" id="queue-section">
+            <h2>Reservation Queue</h2>
+            <div class="controls">
+                <button onclick="refreshQueue()">↻ Refresh</button>
+                <div class="timestamp" id="queue-timestamp"></div>
+            </div>
+            <div id="queue-status" class="loading">Loading queue status...</div>
+        </div>
+
+        <div class="section{% if multi_host %} hidden{% endif %}" id="report-section">
+            <h2>GPU Reservation Report</h2>
+            <div class="controls">
+                <div class="control-group">
+                    <label for="days-select">Time Period:</label>
+                    <select id="days-select" onchange="refreshReport()">
+                        <option value="1">Last 24 hours</option>
+                        <option value="3">Last 3 days</option>
+                        <option value="7">Last 7 days</option>
+                        <option value="14">Last 14 days</option>
+                        <option value="30" selected>Last 30 days</option>
+                        <option value="60">Last 60 days</option>
+                        <option value="90">Last 90 days</option>
+                    </select>
+                </div>
+                <button onclick="refreshReport()">↻ Refresh</button>
+                <div class="timestamp" id="report-timestamp"></div>
+            </div>
+            <div id="usage-report" class="loading">Loading reservation report...</div>
+        </div>
+    </div>
+
+    <script src="{{ url_for('static', filename='dashboard.js') }}"></script>
+</body>
+</html>
