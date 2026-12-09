@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.0 (2026-12-09)
+
+### Added
+
+- Separate admin and client Unix sockets, with client access limited to agent and low-priority roles.
+- UUID-based pool membership, exclusions, capacity limits, standby GPU budgets, and role or owner pins through `pool create`, `pool set`, `pool pin`, and `pool unpin`.
+- Judge-priority queueing, strict idle checks, and clean VRAM handoff for evaluation workloads.
+- Owner-scoped `fence` and `unfence` commands to withhold a GPU from new grants and standby signals. Fencing reports whether an existing lease still needs to drain.
+- Admin `verify_grant` requests for confirming the GPU, process identity, and strict clean judge lease before starting a supervised evaluation.
+- Contention observations during `run`, JSON receipts, good or degraded run quality, and bounded post-run policies through `--on-contention` and `--max-retries`.
+
+### Changed
+
+- Standby VRAM signals yield to external GPU activity and migrate to another eligible idle GPU when available.
+- Pool status, dashboard views, and JSON usage reports include membership, pins, fences, and run-quality evidence.
+
+### Upgrade
+
+Stop the Python service before replacing its environment, then restart with the same service account, launch record, and state database. For shared fleets, expose only the client socket to agents and keep the admin socket with trusted host processes. Resolve active owner-scoped fences before rolling a Redis-backed pool back to the Go service. See the [socket setup](docs/commands.md#dual-socket-role-boundaries) and [Redis cutover instructions](docs/redis-compatibility.md).
+
 ## 1.3.0 (2026-12-09)
 
 ### Breaking changes
