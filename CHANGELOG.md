@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.4.1 (2026-12-09)
+
+### Fixed
+
+- Guard standby VRAM growth against concurrent grants, fencing, external contention, and pool capacity changes. Preserve quarantine state when driver cleanup fails and track missing GPUs by UUID.
+- Preserve leases and release history for non-contiguous Redis GPU indices, retry conflicting snapshots, and retain NVIDIA devices with unavailable utilization telemetry while treating them as busy.
+- Apply priority ordering to every claim, release invalid or lower-priority partial holds, try alternative clean GPUs, and reject unsatisfiable exclusions immediately.
+- Keep admin requests responsive during telemetry and clean-VRAM checks, bound client handlers, cancel unacknowledged claims, and drain handlers before service restart.
+- Validate the initial heartbeat before workload launch, clean up descendants on exit or failure, retry transient service errors, and retain completed receipts when alternate GPUs are exhausted.
+- Render fenced devices explicitly and reject conflicting or empty command options.
+
+### Security
+
+- Enforce client permissions for non-operator accounts on group-shared sockets, require an active owned lease for client contention reports, and protect partial judge leases.
+- Verify host process identities across PID namespaces and redact host process details from client contention responses.
+
+### Upgrade
+
+Stop the Python service before replacing its environment, then restart with the same service account, launch record, and state database. Group-shared socket access now grants client permissions to non-operator accounts; use the operator account and admin socket for judge workloads and pool management. Lower-priority claims wait behind the queue head even when they request different GPUs. See the [socket setup](docs/commands.md#dual-socket-role-boundaries) and [reservation rules](docs/reservations.md).
+
 ## 1.4.0 (2026-12-09)
 
 ### Added
