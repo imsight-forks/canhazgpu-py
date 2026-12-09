@@ -1,15 +1,19 @@
 # Changelog
 
-## Unreleased
+## 1.3.0 (2026-12-09)
 
 ### Breaking changes
 
-- The Python CLI installs `canhazgpu-py` and `chg-py`, with separate Bash completion for coexistence with the Go CLI.
+- Rename the Python commands from `canhazgpu` and `chg` to `canhazgpu-py` and `chg-py`, with separate Bash completion for coexistence with the Go CLI.
 - The Python CLI discovers `.canhazgpu-py` config files and reads settings from `CANHAZGPU_PY_*`. An existing config file can be selected by path with `--config` or `CANHAZGPU_PY_CONFIG`.
 
 ### Changed
 
 - Remote status and report queries prefer `canhazgpu-py` on the SSH session's PATH. They use `canhazgpu` only if the Python command is absent.
+
+### Upgrade
+
+Stop the Python service before replacing its tool environment. For a `uv` installation, run `uv tool uninstall canhazgpu-py` followed by `uv tool install canhazgpu-py`, then update command invocations, completion, and environment variables to the Python names. Rename automatically discovered configuration files to `.canhazgpu-py.*`, or select the existing file with `--config` or `CANHAZGPU_PY_CONFIG`. Restart with the same service account and launch record to retain the pool, SQLite reservations, and usage history. See the [upgrade instructions](README.md#upgrade-from-python-120-or-earlier).
 
 ## 1.2.0 (2026-12-09)
 
