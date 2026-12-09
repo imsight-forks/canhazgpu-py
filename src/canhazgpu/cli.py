@@ -176,7 +176,7 @@ def _resolve(ctx: click.Context, command: str) -> Resolved:
     metadata.version("canhazgpu-py"),
     "--version",
     "-v",
-    message="canhazgpu version %(version)s",
+    message="canhazgpu-py version %(version)s",
 )
 @_globals
 @click.pass_context

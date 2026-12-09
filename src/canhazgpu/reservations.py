@@ -63,7 +63,7 @@ def _ids(value: Any) -> tuple[int, ...]:
 def _pool(state: State) -> Pool:
     if state.pool is None:
         raise ReservationError(
-            "GPU pool not initialized. Run canhazgpu admin --gpus N."
+            "GPU pool not initialized. Run canhazgpu-py admin --gpus N."
         )
     return state.pool
 

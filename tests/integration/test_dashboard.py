@@ -1,8 +1,9 @@
 """Exercise the dashboard and status clients without real GPUs or an SSH host."""
 
 import json
+import subprocess
 from datetime import UTC, datetime
-from subprocess import CompletedProcess
+from pathlib import Path
 from typing import Any, TypedDict
 
 import pytest
@@ -51,45 +52,86 @@ def devices() -> list[DeviceStatus]:
 
 
 @pytest.fixture
-def stub_ssh(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+def stub_ssh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[tuple[str, str]]:
+    """Run the actual remote shell dispatch against isolated peer PATHs."""
     calls: list[tuple[str, str]] = []
+    local_run = subprocess.run
+    stub = tmp_path / "stub"
+    stub.write_text(
+        """#!/bin/sh
+printf '%s\\n' "${0##*/} $*" >> "$REMOTE_CALLS"
+case "$REMOTE_PEER:${0##*/}" in
+    broken:canhazgpu-py)
+        printf '%s\\n' 'test service unavailable' >&2
+        exit 1
+        ;;
+    malformed:canhazgpu-py)
+        printf '%s\\n' 'invalid json'
+        exit 0
+        ;;
+esac
+case "$1:$2:$#" in
+    status:--json:2)
+        printf '%s\\n' '[{"gpu_id": 0, "status": "AVAILABLE", "gpu_model": "RTX 3090"}]'
+        ;;
+    report:--json:4)
+        [ "$3" = "--days" ] || exit 99
+        if [ "$REMOTE_PEER" = "old-go" ]; then
+            printf '%s\\n' 'unknown flag: --json' >&2
+            exit 1
+        fi
+        printf '{"users": null, "total_gpu_hours": 0, "total_reservations": 0, '
+        printf '"unique_users": 0, "start_date": "2026-01-01", "end_date": "2026-01-02", '
+        printf '"days": %s}\\n' "$4"
+        ;;
+    *)
+        printf 'unexpected arguments: %s\\n' "$*" >&2
+        exit 99
+        ;;
+esac
+"""
+    )
+    stub.chmod(0o755)
+    both = ("canhazgpu", "canhazgpu-py")
+    commands = {
+        "working": both,
+        "legacy": ("canhazgpu",),
+        "python-only": ("canhazgpu-py",),
+        "old-go": ("canhazgpu",),
+        "broken": both,
+        "malformed": both,
+        "missing": (),
+    }
+    for host, executables in commands.items():
+        directory = tmp_path / host
+        directory.mkdir()
+        (directory / "sh").symlink_to("/bin/sh")
+        (directory / "calls").touch()
+        for executable in executables:
+            (directory / executable).symlink_to(stub)
 
-    def run(arguments: list[str], **parameters: Any) -> CompletedProcess[str]:
+    def run(
+        arguments: list[str], **parameters: Any
+    ) -> subprocess.CompletedProcess[str]:
         assert arguments[0] == "ssh"
         assert arguments[-3] == "--"
         assert parameters["timeout"] == 15
         host, command = arguments[-2:]
-        calls.append((host, command))
         if host == "offline":
-            return CompletedProcess(arguments, 255, "", "Connection refused")
-        if command == "canhazgpu status --json":
-            return CompletedProcess(
-                arguments,
-                0,
-                json.dumps(
-                    [{"gpu_id": 0, "status": "AVAILABLE", "gpu_model": "RTX 3090"}]
-                ),
-                "",
-            )
-        if command.startswith("canhazgpu report --json --days "):
-            days = int(command.rsplit(" ", 1)[1])
-            return CompletedProcess(
-                arguments,
-                0,
-                json.dumps(
-                    {
-                        "users": None,
-                        "total_gpu_hours": 0,
-                        "total_reservations": 0,
-                        "unique_users": 0,
-                        "start_date": "2026-01-01",
-                        "end_date": "2026-01-02",
-                        "days": days,
-                    }
-                ),
-                "",
-            )
-        raise AssertionError(command)
+            return subprocess.CompletedProcess(arguments, 255, "", "Connection refused")
+        assert host in commands
+        directory = tmp_path / host
+        log = directory / "calls"
+        offset = log.stat().st_size
+        result = local_run(
+            ["/bin/sh", "-c", command],
+            env={"PATH": str(directory), "REMOTE_PEER": host, "REMOTE_CALLS": str(log)},
+            **parameters,
+        )
+        with log.open() as stream:
+            stream.seek(offset)
+            calls.extend((host, line.strip()) for line in stream)
+        return result
 
     monkeypatch.setattr("canhazgpu.remote.subprocess.run", run)
     return calls
@@ -130,7 +172,7 @@ def test_status_shapes_and_failed_peer(
     assert all_hosts["localhost"][0]["UnreservedUsers"] is None
     assert all_hosts["working"][0]["GPUID"] == 0
     assert "Connection refused" in all_hosts["offline"]["error"]
-    assert ("working", "canhazgpu status --json") in stub_ssh
+    assert ("working", "canhazgpu-py status --json") in stub_ssh
 
     options["summary"] = True
     options["json_output"] = False
@@ -311,7 +353,7 @@ def test_pool_exposes_the_local_snapshot_during_resize(
     assert client.post("/api/pool").status_code == 405
     assert client.get("/api/pool?host=working").status_code == 400
     assert client.get("/api/hosts/status?host=working").get_json()["statuses"]
-    assert stub_ssh == [("working", "canhazgpu status --json")]
+    assert stub_ssh == [("working", "canhazgpu-py status --json")]
 
 
 def test_pool_distinguishes_a_stopped_pool_from_an_absent_pool() -> None:
@@ -382,7 +424,51 @@ def test_remote_only_mode(stub_ssh: list[tuple[str, str]]) -> None:
         )
     )
     assert list(result) == ["working"]
-    assert ("working", "canhazgpu status --json") in stub_ssh
+    assert ("working", "canhazgpu-py status --json") in stub_ssh
+
+
+def test_mixed_remote_commands_report_selected_peer_results(
+    stub_ssh: list[tuple[str, str]],
+) -> None:
+    def unavailable(operation: str, **kwargs: object) -> object:
+        raise ServiceUnavailable("test service unavailable")
+
+    installed = {
+        "working": "canhazgpu-py",
+        "python-only": "canhazgpu-py",
+        "legacy": "canhazgpu",
+        "old-go": "canhazgpu",
+        "broken": "canhazgpu-py",
+        "malformed": "canhazgpu-py",
+    }
+    hosts = (*installed, "missing")
+    client = create_app(unavailable, remote_hosts=hosts).test_client()
+    statuses = {row["host"]: row for row in client.get("/api/hosts/status").get_json()}
+    for host in ("working", "python-only", "legacy", "old-go"):
+        assert statuses[host]["summary"]["available"] == 1
+    assert "test service unavailable" in statuses["broken"]["error"]
+    assert "invalid JSON from malformed" in statuses["malformed"]["error"]
+    assert "canhazgpu-py and canhazgpu" in statuses["missing"]["error"]
+    assert sorted(stub_ssh) == sorted(
+        (host, f"{name} status --json") for host, name in installed.items()
+    )
+
+    stub_ssh.clear()
+    for host in ("working", "python-only", "legacy"):
+        assert client.get(f"/api/report?host={host}&days=7").get_json()["days"] == 7
+    failures = {
+        "old-go": b"too old to provide JSON GPU utilization reports",
+        "broken": b"test service unavailable",
+        "malformed": b"invalid JSON from malformed",
+        "missing": b"canhazgpu-py and canhazgpu",
+    }
+    for host, message in failures.items():
+        report = client.get(f"/api/report?host={host}&days=7")
+        assert report.status_code == 500
+        assert message in report.data
+    assert stub_ssh == [
+        (host, f"{name} report --json --days 7") for host, name in installed.items()
+    ]
 
 
 def test_demo_runs_without_service_or_ssh(stub_ssh: list[tuple[str, str]]) -> None:

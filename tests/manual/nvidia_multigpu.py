@@ -284,7 +284,7 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--gpu-ids", nargs=2, type=int, metavar=("FIRST", "SECOND"))
     mode.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--executable", default="canhazgpu")
+    parser.add_argument("--executable", default="canhazgpu-py")
     args = parser.parse_args()
     if args.worker is not None:
         _cuda_worker(args.worker)

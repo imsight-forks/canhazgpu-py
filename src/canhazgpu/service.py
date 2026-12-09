@@ -52,12 +52,12 @@ def call(socket_path: str, operation: str, **params: Any) -> Any:
                 line = reader.readline(_FRAME_LIMIT + 1)
     except OSError as exc:
         raise ServiceUnavailable(
-            f"Cannot reach canhazgpu service at {socket_path}. "
-            "Start it with 'canhazgpu service start'."
+            f"Cannot reach canhazgpu-py service at {socket_path}. "
+            "Start it with 'canhazgpu-py service start'."
         ) from exc
     if not line:
         raise ServiceUnavailable(
-            f"Connection to canhazgpu service at {socket_path} closed"
+            f"Connection to canhazgpu-py service at {socket_path} closed"
         )
     if len(line) > _FRAME_LIMIT:
         raise ServiceError("Service response exceeded the frame limit")
@@ -69,7 +69,7 @@ def call(socket_path: str, operation: str, **params: Any) -> Any:
             raise ServiceError(reply["error"])
         return reply["result"]
     except (KeyError, TypeError, ValueError) as exc:
-        raise ServiceError("Invalid response from canhazgpu service") from exc
+        raise ServiceError("Invalid response from canhazgpu-py service") from exc
 
 
 def _read_launch(settings: Settings) -> Settings | None:
@@ -299,7 +299,7 @@ def _serve(
             guard.bind("\0canhazgpu.allocator.v1")
         except OSError as exc:
             raise ServiceError(
-                "A live canhazgpu service already manages this host"
+                "A live canhazgpu-py service already manages this host"
             ) from exc
         store: Store
         if settings.backend == "redis":
@@ -472,7 +472,8 @@ def _serve(
                 maintenance.start()
                 if foreground:
                     print(
-                        f"canhazgpu service listening on {settings.socket}", flush=True
+                        f"canhazgpu-py service listening on {settings.socket}",
+                        flush=True,
                     )
                 last_tick_error = None
                 while not stopping.is_set():

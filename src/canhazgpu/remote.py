@@ -13,6 +13,16 @@ from typing import cast
 from .projections import DeviceStatus, Report, UserUsage
 
 _SSH_TIMEOUT = 15
+_REMOTE_CLI = """\
+if command -v canhazgpu-py >/dev/null 2>&1; then
+    exec canhazgpu-py "$@"
+elif command -v canhazgpu >/dev/null 2>&1; then
+    exec canhazgpu "$@"
+else
+    printf '%s\\n' 'canhazgpu-py and canhazgpu are missing from the remote PATH' >&2
+    exit 127
+fi
+"""
 
 
 class RemoteError(RuntimeError):
@@ -61,6 +71,10 @@ def _ssh(host: str, arguments: tuple[str, ...]) -> str:
     return completed.stdout
 
 
+def _remote_cli(host: str, *arguments: str) -> str:
+    return _ssh(host, ("sh", "-c", _REMOTE_CLI, "canhazgpu-remote", *arguments))
+
+
 def _read_json(stdout: str, host: str) -> object:
     try:
         return json.loads(stdout)
@@ -91,7 +105,7 @@ def _probe_model(host: str) -> str:
 
 def remote_status(host: str) -> list[DeviceStatus]:
     """Read the single-host Go wire format and reconstruct canonical GPU rows."""
-    payload = _read_json(_ssh(host, ("canhazgpu", "status", "--json")), host)
+    payload = _read_json(_remote_cli(host, "status", "--json"), host)
     if not isinstance(payload, list):
         raise RemoteError(f"invalid GPU status array from {host}")
 
@@ -189,11 +203,11 @@ def _report_users(value: object) -> list[UserUsage] | None:
 def remote_report(host: str, days: int) -> Report:
     """Fetch the pinned utilization report shape from a Go or Python host."""
     try:
-        stdout = _ssh(host, ("canhazgpu", "report", "--json", "--days", str(days)))
+        stdout = _remote_cli(host, "report", "--json", "--days", str(days))
     except RemoteError as exc:
         if "unknown flag: --json" in str(exc):
             raise RemoteError(
-                "remote host canhazgpu too old to provide GPU utilization report"
+                f"canhazgpu on {host} is too old to provide JSON GPU utilization reports"
             ) from exc
         raise
     payload = _read_json(stdout, host)

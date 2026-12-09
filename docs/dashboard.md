@@ -1,8 +1,10 @@
 # Dashboard and remote monitoring
 
-Run `canhazgpu web` to view the local pool. The default listen address is `0.0.0.0:8080`. Set `--host` or `--port` to choose another address, or use `--demo` for simulated GPUs, pool signals, reservations, and queue data.
+Run `canhazgpu-py web` to view the local pool. The default listen address is `0.0.0.0:8080`. Set `--host` or `--port` to choose another address, or use `--demo` for simulated GPUs, pool signals, reservations, and queue data.
 
-Use `canhazgpu status --remote HOST` to read a peer and `canhazgpu status --all --remote-host HOST` to include a peer in the aggregate view. Repeat `--remote-host` for additional peers, or supply the `remote_hosts` list in configuration. The same aliases appear in the dashboard when passed to `web`. Status and report queries use SSH with the configured local identity and the `canhazgpu` executable on the remote host. A failed peer appears independently of healthy peers. The dashboard opens in remote-only mode when the local service is unreachable and remote hosts are configured.
+Use `canhazgpu-py status --remote HOST` to read a peer and `canhazgpu-py status --all --remote-host HOST` to include a peer in the aggregate view. Repeat `--remote-host` for additional peers, or supply the `remote_hosts` list in configuration. The same aliases appear in the dashboard when passed to `web`.
+
+Status and report queries use SSH with the configured local identity. Each query selects `canhazgpu-py` on the noninteractive SSH PATH, or `canhazgpu` if the Python command is absent. Use `ssh HOST 'command -v canhazgpu-py || command -v canhazgpu'` to check which command the SSH session can find. Errors from the selected command appear for that peer. The dashboard opens in remote-only mode when the local service is unreachable and remote hosts are configured.
 
 ## Local pool view
 

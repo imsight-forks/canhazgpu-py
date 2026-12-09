@@ -45,7 +45,7 @@ def settings_at(root: Path) -> Settings:
 def test_lifecycle_reuses_flag_settings_and_manual_grant(tmp_path: Path) -> None:
     settings = settings_at(tmp_path)
     assert not status(settings)["running"]
-    with pytest.raises(ServiceUnavailable, match="canhazgpu service start"):
+    with pytest.raises(ServiceUnavailable, match="canhazgpu-py service start"):
         call(settings.socket, "status")
     # A stopped instance can leave its own socket inode after a crash.
     with socket.socket(socket.AF_UNIX) as stale:
@@ -54,6 +54,8 @@ def test_lifecycle_reuses_flag_settings_and_manual_grant(tmp_path: Path) -> None
     start(settings)
     try:
         assert not status(settings)["initialized"]
+        with pytest.raises(ServiceError, match="canhazgpu-py admin --gpus"):
+            call(settings.socket, "status")
         call(settings.socket, "admin", gpus=2, provider="fake")
         grant = call(
             settings.socket,

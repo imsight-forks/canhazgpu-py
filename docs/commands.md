@@ -5,13 +5,13 @@ Start the bundled service once on the host as the pool operator. Use the same so
 ```bash
 canhazgpu_state="${XDG_STATE_HOME:-$HOME/.local/state}/canhazgpu"
 install -d -m 700 "$canhazgpu_state"
-canhazgpu service start --socket "$canhazgpu_state/control.sock" --db-path "$canhazgpu_state/state.sqlite3"
-canhazgpu pool create --gpus 4 --provider fake --signal-vram 512MiB
-canhazgpu pool start
-canhazgpu pool status --json
+canhazgpu-py service start --socket "$canhazgpu_state/control.sock" --db-path "$canhazgpu_state/state.sqlite3"
+canhazgpu-py pool create --gpus 4 --provider fake --signal-vram 512MiB
+canhazgpu-py pool start
+canhazgpu-py pool status --json
 ```
 
-The operator's default launch record supplies the socket when subsequent commands omit it. Other Linux accounts use `--socket`, `CANHAZGPU_SOCKET`, or their config file to select the shared socket. The operator can configure an allowed socket group with `--group`. The same commands also work through `chg`.
+The operator's default launch record supplies the socket when subsequent commands omit it. Other Linux accounts use `--socket`, `CANHAZGPU_PY_SOCKET`, or their config file to select the shared socket. The operator can configure an allowed socket group with `--group`. The same commands also work through `chg-py`.
 
 `pool create` saves a stopped definition. `pool start` opens admission as members become ready. Check `pool status` for the desired state, current phase, revision, requested bytes, and each member's actual bytes, readiness, observation time, and errors. An `active` pool has finished applying its current policy to all members. A `degraded` pool shows errors for members that failed to apply the current policy.
 
@@ -20,12 +20,12 @@ The operator's default launch record supplies the socket when subsequent command
 With the pool running, inspect availability and request GPUs.
 
 ```bash
-canhazgpu status --json
-canhazgpu reserve --gpu-ids 1,3 --duration 30m --short
-canhazgpu queue
-canhazgpu report --days 7
-canhazgpu release --gpu-ids 1,3
-canhazgpu run --gpus 1 --timeout 1h -- /bin/sh -c 'printenv CUDA_VISIBLE_DEVICES'
+canhazgpu-py status --json
+canhazgpu-py reserve --gpu-ids 1,3 --duration 30m --short
+canhazgpu-py queue
+canhazgpu-py report --days 7
+canhazgpu-py release --gpu-ids 1,3
+canhazgpu-py run --gpus 1 --timeout 1h -- /bin/sh -c 'printenv CUDA_VISIBLE_DEVICES'
 ```
 
 `run` and `reserve` wait for capacity by default. `--nonblock` returns immediately when the request cannot be filled. `--wait 30s` bounds waiting and `--timeout` bounds workload execution. Duration values support `s`, `m`, `h`, and `d`. Hours and days also support fractional forms such as `0.5h`. For `reserve --short`, stdout contains only the sorted comma-separated GPU IDs and queue messages go to stderr.
@@ -37,32 +37,32 @@ canhazgpu run --gpus 1 --timeout 1h -- /bin/sh -c 'printenv CUDA_VISIBLE_DEVICES
 ## Resize, stop, and delete a pool
 
 ```bash
-canhazgpu pool set --signal-vram 1GiB
-canhazgpu pool status
+canhazgpu-py pool set --signal-vram 1GiB
+canhazgpu-py pool status
 ```
 
 `pool set` updates the requested signal independently of client reservation ownership. A nonzero size requests a VRAM allocation held by the service on every ready GPU. Workload memory remains independently owned, including client-managed CUDA allocations such as KernelBot. A size of `0` releases the service-owned signals while leaving a running pool available. The fake provider simulates signals for testing. For a native AMD pool, leave signaling disabled.
 
 ```bash
-canhazgpu pool stop
-canhazgpu pool status
+canhazgpu-py pool stop
+canhazgpu-py pool status
 ```
 
 A stop closes admission, cancels waiting requests, and gives live jobs and manual holds time to finish. The service releases its signals when draining finishes. After `pool status` reports `stopped`, remove the pool definition and then stop the daemon if you are finished with it.
 
 ```bash
-canhazgpu pool delete
-canhazgpu service stop
+canhazgpu-py pool delete
+canhazgpu-py service stop
 ```
 
 `pool delete` preserves usage history. A service restart preserves pool intent and restores service-owned signals, with a gap while the daemon restarts and reallocates. Use `pool stop` when you want the pool to stay stopped after the service restarts.
 
 ## Bash completion
 
-Enable Bash completion for both `canhazgpu` and `chg` with the packaged script. Completion after `run --` uses the workload command's own completion handler when available.
+Enable Bash completion for both `canhazgpu-py` and `chg-py` with the packaged script. You can source it alongside the Go completion script in either order. Completion after `run --` uses the workload command's own completion handler when available.
 
 ```bash
-source <(canhazgpu completion bash)
+source <(canhazgpu-py completion bash)
 ```
 
 See the settings and precedence for this command surface. [Configuration](configuration.md)

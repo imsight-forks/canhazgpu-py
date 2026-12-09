@@ -4,10 +4,10 @@ Existing Go installations can run the Python service against the same Redis pool
 
 ```bash
 uv tool install 'canhazgpu-py[redis]'
-canhazgpu service start --backend redis \
+canhazgpu-py service start --backend redis \
   --redis-host localhost --redis-port 6379 --redis-db 0
-canhazgpu status --json
-canhazgpu report --json
+canhazgpu-py status --json
+canhazgpu-py report --json
 ```
 
 Before cutover, allow Go-managed runs to finish and have waiting requests finish or cancel. Stop invoking Go clients and observers for this pool so the Python service becomes the sole writer. Start the Python service against the existing database, then verify the provider, card count, manual holds, and usage reports before resuming work. The service reads the initialized pool from Redis. On a host operated with several pools over time, manage the correct service launch record explicitly with `--launch-path`.

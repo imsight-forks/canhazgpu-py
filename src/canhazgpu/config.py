@@ -19,6 +19,8 @@ from .state import MAX_SIGNAL_BYTES
 type Value = str | int | bool | tuple[str, ...] | tuple[int, ...] | None
 type Kind = type[str | int | bool] | Literal["ids", "hosts", "size"]
 
+_ENV_PREFIX = "CANHAZGPU_PY_"
+
 _SIZE_MULTIPLIERS = {
     "": 1,
     "b": 1,
@@ -338,7 +340,7 @@ def _file_values(selected: str | None) -> dict[str, object]:
         path = Path(selected).expanduser()
     else:
         candidates = (
-            directory / f".canhazgpu{suffix}"
+            directory / f".canhazgpu-py{suffix}"
             for directory in (Path.home(), Path.cwd())
             for suffix in (".yaml", ".yml", ".json", ".toml")
         )
@@ -370,8 +372,8 @@ def _file_values(selected: str | None) -> dict[str, object]:
 def _env_keys(key: str) -> tuple[str, str]:
     uppercase = key.upper()
     return (
-        f"CANHAZGPU_{uppercase.replace('.', '_').replace('-', '_')}",
-        f"CANHAZGPU_{uppercase}",
+        f"{_ENV_PREFIX}{uppercase.replace('.', '_').replace('-', '_')}",
+        f"{_ENV_PREFIX}{uppercase}",
     )
 
 
@@ -380,7 +382,7 @@ def resolve(
 ) -> Resolved:
     """Resolve command settings in CLI, environment, file, default order."""
     environ = os.environ if environ is None else environ
-    selected = explicit.get("config", environ.get("CANHAZGPU_CONFIG"))
+    selected = explicit.get("config", environ.get(f"{_ENV_PREFIX}CONFIG"))
     file = _file_values(selected)
     params: dict[str, Any] = {}
     supplied: dict[str, Value] = {}

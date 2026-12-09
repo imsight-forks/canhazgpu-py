@@ -104,7 +104,7 @@ def test_reject_malformed_or_unrepresentable_sizes(size: str) -> None:
         parse_signal_bytes(size)
 
 
-@pytest.mark.parametrize("executable", ["canhazgpu", "chg"])
+@pytest.mark.parametrize("executable", ["canhazgpu-py", "chg-py"])
 def test_pool_commands_under_both_names(executable: str) -> None:
     runner = CliRunner()
     result = runner.invoke(command.cli, ["pool", "--help"], prog_name=executable)
@@ -163,11 +163,11 @@ def test_pool_config_precedence(
         "  set: {signal_vram: 0.5}\n"
     )
     runner = CliRunner()
-    monkeypatch.setenv("CANHAZGPU_SOCKET", "/tmp/pool.sock")
+    monkeypatch.setenv("CANHAZGPU_PY_SOCKET", "/tmp/pool.sock")
     create = ["pool", "--config", str(path), "create"]
     result = runner.invoke(command.cli, create)
     assert result.exit_code == 0, result.exception
-    monkeypatch.setenv("CANHAZGPU_POOL_CREATE_SIGNAL_VRAM", "2MiB")
+    monkeypatch.setenv("CANHAZGPU_PY_POOL_CREATE_SIGNAL_VRAM", "2MiB")
     result = runner.invoke(command.cli, create)
     assert result.exit_code == 0, result.exception
     result = runner.invoke(command.cli, [*create, "--signal-vram", "0"])
@@ -196,7 +196,7 @@ def test_pool_status_format_precedence(
     result = runner.invoke(command.cli, args)
     assert result.exit_code == 0, result.exception
     assert json.loads(result.stdout) == snapshot
-    monkeypatch.setenv("CANHAZGPU_POOL_STATUS_JSON", "false")
+    monkeypatch.setenv("CANHAZGPU_PY_POOL_STATUS_JSON", "false")
     result = runner.invoke(command.cli, args)
     assert result.exit_code == 0, result.exception
     assert result.stdout.startswith("Pool phase: starting\n")
@@ -219,7 +219,7 @@ def test_creation_defaults_and_supplied_only_updates(
         "pool_create",
         {"gpus": 1, "provider": "", "signal_bytes": 0},
     )
-    monkeypatch.setenv("CANHAZGPU_POOL_CREATE_SIGNAL_VRAM", "2GiB")
+    monkeypatch.setenv("CANHAZGPU_PY_POOL_CREATE_SIGNAL_VRAM", "2GiB")
     result = runner.invoke(command.cli, [*base, "set"])
     assert result.exit_code != 0
     assert "No pool setting provided" in result.stderr
@@ -227,7 +227,7 @@ def test_creation_defaults_and_supplied_only_updates(
     assert result.exit_code != 0
     assert "--gpus cannot be used with pool set" in result.stderr
     assert requests == []
-    monkeypatch.setenv("CANHAZGPU_POOL_SET_SIGNAL_VRAM", "1GiB")
+    monkeypatch.setenv("CANHAZGPU_PY_POOL_SET_SIGNAL_VRAM", "1GiB")
     result = runner.invoke(command.cli, [*base, "set"])
     assert result.exit_code == 0, result.exception
     assert requests.pop() == (

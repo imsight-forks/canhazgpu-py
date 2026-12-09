@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- The Python CLI installs `canhazgpu-py` and `chg-py`, with separate Bash completion for coexistence with the Go CLI.
+- The Python CLI discovers `.canhazgpu-py` config files and reads settings from `CANHAZGPU_PY_*`. An existing config file can be selected by path with `--config` or `CANHAZGPU_PY_CONFIG`.
+
+### Changed
+
+- Remote status and report queries prefer `canhazgpu-py` on the SSH session's PATH. They use `canhazgpu` only if the Python command is absent.
+
 ## 1.2.0 (2026-12-09)
 
 ### Added

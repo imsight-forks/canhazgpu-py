@@ -178,7 +178,7 @@ def _qualify(
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("CANHAZGPU_")
+        if not key.startswith("CANHAZGPU_PY_")
     }
     env.update(
         PATH=str(directory) + os.pathsep + os.environ.get("PATH", os.defpath),
@@ -442,7 +442,7 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--gpu-ids", nargs=2, type=int, metavar=("FIRST", "SECOND"))
     mode.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--executable", default="canhazgpu")
+    parser.add_argument("--executable", default="canhazgpu-py")
     args = parser.parse_args()
     if args.worker is not None:
         _cuda_worker(
@@ -456,7 +456,7 @@ def main() -> None:
     smi = shutil.which("nvidia-smi")
     executable = shutil.which(args.executable)
     if not smi or not executable:
-        parser.error("Install nvidia-smi and the canhazgpu wheel before qualifying")
+        parser.error("Install nvidia-smi and the canhazgpu-py wheel before qualifying")
     with TemporaryDirectory(prefix="chg-signals-") as temp:
         receipt = _qualify(
             os.path.abspath(executable),

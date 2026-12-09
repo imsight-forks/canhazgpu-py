@@ -3,10 +3,10 @@
 Start one service for the GPU pool. The base package includes the service, SQLite, and the dashboard. The operator runs the service, initializes the pool, and grants its members access to the socket.
 
 ```bash
-canhazgpu service start
-canhazgpu admin --gpus 8 --provider nvidia
-canhazgpu service status
-canhazgpu status --summary
+canhazgpu-py service start
+canhazgpu-py admin --gpus 8 --provider nvidia
+canhazgpu-py service status
+canhazgpu-py status --summary
 ```
 
 Use the host's device count. Without `--provider`, setup detects an available system GPU tool. With `--provider fake`, it initializes a simulated pool for CPU-only verification.
@@ -17,15 +17,15 @@ An operator can choose paths with flags. The following example creates a private
 
 ```bash
 mkdir -p "$HOME/.local/state/canhazgpu"
-canhazgpu service start \
+canhazgpu-py service start \
   --socket "$HOME/.local/state/canhazgpu/control.sock" \
   --db-path "$HOME/.local/state/canhazgpu/state.sqlite3"
-canhazgpu admin --gpus 4 --provider fake
-canhazgpu reserve --gpus 2 --duration 30m
-canhazgpu release
+canhazgpu-py admin --gpus 4 --provider fake
+canhazgpu-py reserve --gpus 2 --duration 30m
+canhazgpu-py release
 ```
 
-The operator's default launch record is `$XDG_STATE_HOME/canhazgpu/launch.json`, with `$HOME/.local/state` as the fallback. Set `--launch-path` to choose another record. Independently installed clients can select a custom shared endpoint with `--socket`, `CANHAZGPU_SOCKET`, or the optional configuration file. Explicit flags override values from those other sources.
+The operator's default launch record is `$XDG_STATE_HOME/canhazgpu/launch.json`, with `$HOME/.local/state` as the fallback. Set `--launch-path` to choose another record. Independently installed clients can select a custom shared endpoint with `--socket`, `CANHAZGPU_PY_SOCKET`, or the optional configuration file. Explicit flags override values from those other sources.
 
 `service start` starts a detached process and checks readiness. Add `--foreground` to run under a process manager, or set `--log-path` to capture detached service output. `service stop` settles waiting requests and preserves durable reservations, usage history, and workload ownership. The caller's per-run supervisor continues monitoring the workload. `service restart` replays the recorded flags. Apply explicit overrides on restart to adjust settings for that pool.
 
