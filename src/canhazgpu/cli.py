@@ -500,7 +500,12 @@ def _fence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
     target = gpu_arg or resolved.params["gpu"]
     if not target:
         raise click.UsageError("Specify a GPU UUID or index to fence")
-    result = _fetch(resolved)("fence", gpu=target, reason=resolved.params["reason"])
+    result = _fetch(resolved)(
+        "fence",
+        gpu=target,
+        owner=resolved.params["owner"],
+        reason=resolved.params["reason"],
+    )
     if resolved.params["json_output"]:
         _service_output(dict(result))
         return
@@ -515,16 +520,20 @@ def _fence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
 @_options(*COMMANDS["unfence"])
 @click.pass_context
 def _unfence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
-    """Clear a fenced GPU UUID or index so it can return to scheduling."""
+    """Remove one owner's fence on a GPU UUID or index."""
     resolved = _resolve(ctx, "unfence")
     target = gpu_arg or resolved.params["gpu"]
     if not target:
         raise click.UsageError("Specify a GPU UUID or index to unfence")
-    result = _fetch(resolved)("unfence", gpu=target)
+    result = _fetch(resolved)("unfence", gpu=target, owner=resolved.params["owner"])
     if resolved.params["json_output"]:
         _service_output(dict(result))
         return
     id_part = f"{result['gpu_id']} " if result.get("gpu_id") is not None else ""
+    if owners := result.get("fence_owners"):
+        remaining = ", ".join(owners)
+        click.echo(f"GPU {id_part}({result['gpu_uuid']}) remains fenced by {remaining}")
+        return
     click.echo(f"Unfenced GPU {id_part}({result['gpu_uuid']})")
 
 

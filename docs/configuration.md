@@ -48,8 +48,8 @@ Use the keys below under the named command in the file. For environment variable
 | `pool.pin` | `gpu`, `role`, `owner`, `json` |
 | `pool.unpin` | `gpu`, `json` |
 | `pool.status` | `json` |
-| `fence` | `gpu`, `reason`, `json` |
-| `unfence` | `gpu`, `json` |
+| `fence` | `gpu`, `owner`, `reason`, `json` |
+| `unfence` | `gpu`, `owner`, `json` |
 | `run` | `gpus`, `gpu-ids`, `timeout`, `note`, `user`, `nonblock`, `wait`, `role`, `priority`, `clean-vram`, `idle-profile`, `on-contention`, `max-retries`, `receipt-path` |
 | `reserve` | `gpus`, `gpu-ids`, `duration`, `note`, `user`, `nonblock`, `wait`, `role`, `priority`, `clean-vram`, `idle-profile`, `force`, `short` |
 | `release` | `gpu-ids` |

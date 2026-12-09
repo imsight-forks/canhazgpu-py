@@ -438,6 +438,7 @@ _STANDBY_GPUS = Option(
     "Number of warm-reserved standby GPUs holding VRAM signals.",
 )
 _TARGET_GPU = Option("gpu", ("--gpu",), str, "", "GPU UUID or host index.")
+_FENCE_OWNER = Option("owner", ("--owner",), str, "operator", "Owner of the fence.")
 _PIN_ROLE = Option(
     "role", ("--role",), str, "", "Pin GPU to a role (judge, agent, or low)."
 )
@@ -495,10 +496,11 @@ COMMANDS: dict[str, tuple[Option, ...]] = {
     "release": (_GPU_IDS,),
     "fence": (
         _TARGET_GPU,
+        _FENCE_OWNER,
         Option("reason", ("--reason",), str, "", "Reason for fencing the GPU."),
         _JSON,
     ),
-    "unfence": (_TARGET_GPU, _JSON),
+    "unfence": (_TARGET_GPU, _FENCE_OWNER, _JSON),
     "status": (
         _JSON,
         Option(

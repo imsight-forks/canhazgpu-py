@@ -48,6 +48,7 @@ class PoolDeviceStatus(TypedDict):
     device_state: NotRequired[str]
     pin: NotRequired[dict[str, str | None] | None]
     fence_reason: NotRequired[str | None]
+    fence_owners: NotRequired[list[str]]
     external_busy_until: NotRequired[str | None]
 
 
@@ -470,6 +471,8 @@ class PoolSignals:
                         else None
                     ),
                 }
+                if rec is not None and rec.status == "FENCED":
+                    device_entry["fence_owners"] = sorted(rec.fences)
                 devices.append(device_entry)
 
             if pool.desired_state == "stopped":

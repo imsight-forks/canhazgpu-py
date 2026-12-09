@@ -90,10 +90,37 @@ When an external process occupies a `STANDBY` GPU, the arbiter SHALL release its
 
 ### Requirement: Support external contention quarantine and operator fencing RPCs
 
-The arbiter SHALL expose `report_contention` (marking a GPU `EXTERNAL_BUSY` with a cooldown before returning to `IDLE` once clean) and admin-only `fence` / `unfence` operations (withholding a `FENCED` GPU from all grants and standby signaling until explicitly cleared).
+The arbiter SHALL expose `report_contention`, marking a GPU `EXTERNAL_BUSY` until its cooldown and clean telemetry checks finish. Admin-only `fence` and `unfence` operations SHALL add or remove an independent fence for an owner on a physical GPU. An omitted owner or a legacy fence uses the `operator` owner. A GPU with any remaining fences SHALL stay `FENCED` and be excluded from grants and standby signaling.
 
 #### Scenario: Fenced GPU stays excluded until explicitly cleared
 
 - **GIVEN** an evaluator or watchdog reports uncertain cleanup via `fence(gpu_uuid, reason)` over the admin socket
 - **WHEN** agents or judges request GPUs or the standby reconciler runs
-- **THEN** the fenced GPU is never granted or signaled until an authorized `unfence(gpu_uuid)` succeeds
+- **THEN** the fenced GPU is never granted or signaled until its final fence is cleared
+
+#### Scenario: Verified watchdog recovery preserves an operator fence
+
+- **GIVEN** both `operator` and `watchdog` have fenced a GPU
+- **WHEN** Watchdog clears its fence with `unfence(gpu_uuid, owner="watchdog")`
+- **THEN** the GPU stays `FENCED` and status lists `operator` as the remaining owner
+
+### Requirement: Verify a strict judge grant with the live process identity
+
+The read-only `verify_grant` operation SHALL be admin-only and return just a `verified` boolean. A true result requires a matching grant ID, GPU UUID, PID, process start tick, and boot ID for a live process holding an active, unreleased, nonpartial judge run lease with `clean_vram=true` and `idle_profile="strict"`. Expired leases and fenced or quarantined GPUs SHALL fail verification.
+
+#### Scenario: Host worker verifies a judge grant before evaluation
+
+- **GIVEN** a live KernelBot executor holds a strict clean judge run grant
+- **WHEN** a trusted host worker supplies its grant ID, GPU UUID, and recorded Linux process identity on the admin socket
+- **THEN** the arbiter returns `{"verified": true}`
+- **AND** verification of a different GPU or process identity returns `{"verified": false}` without changing the lease
+
+### Requirement: Restrict count-based claims to a per-request candidate allowlist
+
+A count-based claim MAY supply a non-empty `eligible_uuids` list of physical GPU UUIDs. The arbiter SHALL apply it in addition to pool membership, exclusions, pins, and health checks during immediate claims, queued placement, and clean VRAM handoff. A queued request SHALL retain its original candidate restriction. The `eligible_uuids` list SHALL be distinct from mutually exclusive exact GPU selections `ids` and `uuids`.
+
+#### Scenario: Judge can only claim within its admitted UUIDs
+
+- **GIVEN** the scheduler admits two UUIDs for a one-GPU judge evaluation, one UUID is pinned to another role, and the other UUID is busy
+- **WHEN** the judge requests one GPU with those UUIDs in `eligible_uuids`
+- **THEN** the arbiter grants neither UUID while unavailable and never falls back to a different GPU outside the admitted list

@@ -11,6 +11,7 @@ import pytest
 
 from canhazgpu.state import (
     ContentionEvent,
+    DeviceFence,
     DevicePin,
     DeviceStateRecord,
     History,
@@ -23,6 +24,26 @@ from canhazgpu.state import (
     SQLiteStore,
     Waiter,
 )
+
+
+def test_legacy_fence_row_is_owned_by_operator(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    store = SQLiteStore(path)
+    old = {
+        "uuid": "GPU-2",
+        "status": "FENCED",
+        "fence_reason": "manual teardown",
+        "fenced_at": 12.0,
+        "fenced_by": "ubuntu",
+    }
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO records VALUES ('device_state', ?, ?)",
+            ("GPU-2", json.dumps(old)),
+        )
+    assert store.snapshot().device_states["GPU-2"].fences == {
+        "operator": DeviceFence("manual teardown", 12.0, "ubuntu")
+    }
 
 
 @pytest.mark.parametrize(

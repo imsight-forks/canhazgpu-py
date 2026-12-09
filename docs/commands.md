@@ -43,11 +43,13 @@ Use `pool pin <gpu> [--role judge|agent|low] [--owner <label>]` (or `--gpu <uuid
 
 `pool start` opens admission as members become ready. Check `pool status` for the desired state, current phase, revision, requested bytes, membership policy, pins, and each member's operational state (`IDLE`, `STANDBY`, `LEASED`, `EXTERNAL_BUSY`, or `FENCED`), actual bytes, readiness, observation time, and errors. An `active` pool has finished applying its current policy. A `degraded` pool shows errors for members that failed to apply the current policy.
 
-Operators and watchdogs can quarantine an uncertain card over the admin socket with `fence` and return it to scheduling with `unfence`. Fenced GPUs are withheld from all grants and standby signaling until explicitly cleared.
+Operators and watchdogs can quarantine an uncertain card over the admin socket with `fence`. Each owner holds an independent fence, and `unfence` clears only the selected owner's fence. Both commands default to the `operator` owner. The GPU remains withheld from grants and standby signaling until its last fence is cleared. `status --json` includes the remaining `fence_owners`.
 
 ```bash
 canhazgpu-py fence 3 --reason "unclean CUDA teardown"
 canhazgpu-py unfence 3
+canhazgpu-py fence 3 --owner watchdog --reason "unresolved maintenance"
+canhazgpu-py unfence 3 --owner watchdog
 ```
 
 ## Client commands

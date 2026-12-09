@@ -25,6 +25,7 @@ from .state import (
     SignalObservation,
     State,
     Waiter,
+    _decode_device_state,
     _decode_record,
     assign_pool_generation,
 )
@@ -39,6 +40,7 @@ _HISTORY = _PREFIX + "usage_history_sorted"
 _OUTCOMES = _PREFIX + "py:outcomes"
 _POOL = _PREFIX + "py:pool"
 _SIGNALS = _PREFIX + "py:signals"
+_DEVICE_STATES = _PREFIX + "py:device_states"
 _GENERATION = _PREFIX + "py:generation"
 _META = "_canhazgpu_py"
 _HISTORY_TTL = 90 * 24 * 3600
@@ -209,6 +211,14 @@ class RedisStore:
                             for index, record in json.loads(signals).items()
                             if record["generation"] == saved.generation
                         }
+                    device_states = cast(str | None, reader.get(_DEVICE_STATES))
+                    if device_states:
+                        saved_states = json.loads(device_states)
+                        if saved_states["generation"] == saved.generation:
+                            state.device_states = {
+                                uuid: _decode_device_state(record)
+                                for uuid, record in saved_states["records"].items()
+                            }
             if state.pool.count > 0:
                 keys = [f"{_GPU}{index}" for index in range(state.pool.count)]
                 for index, raw in enumerate(cast(list[str | None], reader.mget(keys))):
@@ -257,7 +267,7 @@ class RedisStore:
     ) -> None:
         if before.pool != after.pool:
             if after.pool is None:
-                writer.delete(_COUNT, _PROVIDER, _POOL, _SIGNALS)
+                writer.delete(_COUNT, _PROVIDER, _POOL, _SIGNALS, _DEVICE_STATES)
             else:
                 writer.set(_COUNT, after.pool.count)
                 writer.set(_PROVIDER, after.pool.provider)
@@ -272,6 +282,22 @@ class RedisStore:
                 )
             else:
                 writer.delete(_SIGNALS)
+        if before.device_states != after.device_states and after.pool is not None:
+            if after.device_states:
+                writer.set(
+                    _DEVICE_STATES,
+                    json.dumps(
+                        {
+                            "generation": after.pool.generation,
+                            "records": {
+                                uuid: asdict(record)
+                                for uuid, record in after.device_states.items()
+                            },
+                        }
+                    ),
+                )
+            else:
+                writer.delete(_DEVICE_STATES)
         gpu_ids = (
             set(before.leases)
             | set(before.last_released)

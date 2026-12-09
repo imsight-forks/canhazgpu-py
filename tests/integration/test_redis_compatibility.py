@@ -20,7 +20,7 @@ redis = pytest.importorskip("redis")
 from canhazgpu.config import Settings
 from canhazgpu.redis_store import RedisStore, RedisStoreError
 from canhazgpu.service import ServiceError, call, restart, start, status, stop
-from canhazgpu.state import SignalObservation
+from canhazgpu.state import DeviceFence, DeviceStateRecord, SignalObservation
 
 
 @pytest.fixture
@@ -140,22 +140,34 @@ def test_pool_policy_round_trip_and_delete(
     assert pool is not None and pool.generation
     desired = replace(pool, revision=1, desired_state="stopped", signal_bytes=512)
     observation = SignalObservation(pool.generation, 1, "test", "GPU-one", 512, True, 2)
+    fenced = DeviceStateRecord(
+        "GPU-one",
+        status="FENCED",
+        fences={
+            "operator": DeviceFence("manual hold", 2, "admin"),
+            "watchdog": DeviceFence("repair", 3, "admin"),
+        },
+    )
     with store.transaction() as state:
         state.pool = desired
         state.signals[0] = observation
+        state.device_states["GPU-one"] = fenced
     recovered = RedisStore("127.0.0.1", port, 0).snapshot()
     assert recovered.pool == desired
     assert recovered.signals == {0: observation}
+    assert recovered.device_states == {"GPU-one": fenced}
     assert client.get("canhazgpu:provider") == "nvidia"
     with store.transaction() as state:
         state.pool = None
         state.signals.clear()
+        state.device_states.clear()
     assert store.snapshot().pool is None
     assert not client.exists(
         "canhazgpu:gpu_count",
         "canhazgpu:provider",
         "canhazgpu:py:pool",
         "canhazgpu:py:signals",
+        "canhazgpu:py:device_states",
     )
 
 

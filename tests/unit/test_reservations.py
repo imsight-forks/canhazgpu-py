@@ -727,6 +727,18 @@ def test_count_based_clean_vram_skips_four_dirty_gpus_and_never_raises(
     )
     engine.dispatch("admin", {"gpus": 5, "provider": "fake"}, ALICE)
 
+    restricted = claim(
+        engine,
+        "restricted-dirty",
+        ALICE,
+        count=1,
+        eligible_uuids=["fake:0", "fake:2"],
+        clean_vram=True,
+        idle_profile="normal",
+        nonblock=True,
+    )
+    assert restricted["state"] == "busy"
+
     # Skips all 4 dirty GPUs (0..3) and grants clean GPU 4.
     found = claim(
         engine,
@@ -760,6 +772,127 @@ def test_count_based_clean_vram_skips_four_dirty_gpus_and_never_raises(
         idle_profile="normal",
     )
     assert waiting["state"] == "waiting"
+
+
+def test_claim_allowlist_persists_for_queued_judge_and_respects_pool_rules(
+    tmp_path: Path,
+) -> None:
+    engine = fake_pool(tmp_path / "state.sqlite", Clock(), count=5)
+    engine.dispatch("pool_set", {"excluded_gpus": [1]}, ALICE)
+    engine.dispatch("pool_pin", {"gpu": 2, "role": "agent"}, ALICE)
+    claim(engine, "holder", BOB, ids=[3])
+    allowlist = ["fake:1", "fake:2", "fake:3", "fake:4"]
+    settings = {
+        "count": 1,
+        "eligible_uuids": allowlist,
+        "exclude_uuids": ["fake:4"],
+        "kind": "run",
+        "role": "judge",
+        "idle_profile": "strict",
+        "clean_vram": True,
+    }
+    waiting = claim(engine, "constrained-judge", ALICE, **settings)
+    assert waiting["state"] == "waiting"
+    assert engine.store.snapshot().queue[
+        "constrained-judge"
+    ].request.eligible_uuids == tuple(allowlist)
+    with pytest.raises(ReservationError, match="Cannot change eligible_uuids"):
+        claim(engine, "constrained-judge", ALICE, eligible_uuids=["fake:0"])
+    engine.dispatch("release", {"ids": [3]}, BOB)
+    granted = claim(engine, "constrained-judge", ALICE)
+    assert granted["uuids"] == ["fake:3"]
+    with pytest.raises(ReservationError, match="Existing grant is outside"):
+        claim(engine, "constrained-judge", ALICE, eligible_uuids=["fake:0"])
+
+
+@pytest.mark.parametrize("invalid", [[], [0], ["0"], ["fake:0", "fake:0"]])
+def test_claim_rejects_invalid_allowlists(tmp_path: Path, invalid: list[Any]) -> None:
+    engine = fake_pool(tmp_path / "state.sqlite", Clock())
+    with pytest.raises(ReservationError, match="eligible_uuids"):
+        claim(engine, "invalid", ALICE, eligible_uuids=invalid)
+    with pytest.raises(ReservationError, match="count-based"):
+        claim(engine, "exact", ALICE, uuids=["fake:0"], eligible_uuids=["fake:0"])
+
+
+def test_verify_grant_checks_record_and_live_owner_without_writing_state(
+    tmp_path: Path,
+) -> None:
+    clock = Clock()
+    live: bool | None = True
+    engine = Engine(
+        SQLiteStore(tmp_path / "state.sqlite"), clock=clock, alive=lambda _: live
+    )
+    engine.dispatch("admin", {"gpus": 1, "provider": "fake"}, ALICE)
+    granted = claim(
+        engine,
+        "judge",
+        ALICE,
+        kind="run",
+        role="judge",
+        idle_profile="strict",
+        clean_vram=True,
+    )
+    verification = {
+        "grant": granted["grant"],
+        "gpu_uuid": "fake:0",
+        "pid": ALICE.pid,
+        "start_ticks": ALICE.start,
+        "boot_id": ALICE.boot,
+    }
+    original = engine.store.snapshot()
+    assert engine.dispatch("verify_grant", verification, BOB) == {"verified": True}
+    assert engine.store.snapshot() == original
+
+    for mismatch in (
+        {"grant": "other"},
+        {"gpu_uuid": "fake:1"},
+        {"pid": BOB.pid},
+        {"start_ticks": ALICE.start + 1},
+        {"boot_id": "earlier-boot"},
+    ):
+        assert engine.dispatch("verify_grant", verification | mismatch, BOB) == {
+            "verified": False
+        }
+    for live in (False, None):
+        assert engine.dispatch("verify_grant", verification, BOB) == {"verified": False}
+    live = True
+    for invalid_lease in (
+        {"role": "agent"},
+        {"kind": "manual"},
+        {"idle_profile": "normal"},
+        {"clean_vram": False},
+        {"partial": True},
+        {"released": True},
+        {"expires": clock.now},
+    ):
+        with engine.store.transaction() as state:
+            state.leases[0] = replace(original.leases[0], **invalid_lease)
+        assert engine.dispatch("verify_grant", verification, BOB) == {"verified": False}
+
+
+def test_owner_fences_persist_and_clear_independently(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite"
+    engine = fake_pool(path, Clock(), count=1)
+    engine.dispatch("fence", {"gpu": "fake:0", "reason": "operator hold"}, ALICE)
+    engine.dispatch(
+        "fence", {"gpu": "fake:0", "owner": "watchdog", "reason": "maintenance"}, BOB
+    )
+    recovered = Engine(SQLiteStore(path), alive=lambda _: True)
+    status = recovered.dispatch("status", {}, ALICE)[0]
+    assert status["fence_owners"] == ["operator", "watchdog"]
+    assert status["fence_reason"] == "operator hold"
+    unchanged = recovered.dispatch("unfence", {"gpu": "fake:0", "owner": "other"}, BOB)
+    assert unchanged["fence_owners"] == ["operator", "watchdog"]
+    still_fenced = recovered.dispatch(
+        "unfence", {"gpu": "fake:0", "owner": "watchdog"}, BOB
+    )
+    assert still_fenced["status"] == "FENCED"
+    assert still_fenced["fence_owners"] == ["operator"]
+    assert claim(recovered, "held", ALICE, nonblock=True)["state"] == "busy"
+    cleared = recovered.dispatch("unfence", {"gpu": "fake:0"}, ALICE)
+    assert cleared["status"] == "IDLE"
+    assert cleared["fence_owners"] == []
+    assert claim(recovered, "free", ALICE, nonblock=True)["uuids"] == ["fake:0"]
 
 
 def test_status_reports_external_busy_not_error_on_legacy_signaled_pool(

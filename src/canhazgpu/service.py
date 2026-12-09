@@ -447,6 +447,7 @@ def _serve(
                                     "pool_unpin",
                                     "fence",
                                     "unfence",
+                                    "verify_grant",
                                 }
                                 if (
                                     socket_scope == "admin"

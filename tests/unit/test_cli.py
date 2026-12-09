@@ -365,7 +365,13 @@ def test_fence_and_unfence_cli_commands(monkeypatch: pytest.MonkeyPatch) -> None
                 "fenced_at": "2026-12-09T15:00:00Z",
                 "fenced_by": "ops",
             }
-        return {"gpu_uuid": "GPU-abc", "gpu_id": 3, "status": "IDLE"}
+        remaining = ["operator"] if params.get("owner") == "watchdog" else []
+        return {
+            "gpu_uuid": "GPU-abc",
+            "gpu_id": 3,
+            "status": "FENCED" if remaining else "IDLE",
+            "fence_owners": remaining,
+        }
 
     monkeypatch.setattr(command.service, "call", fake_call)
     runner = CliRunner()
@@ -389,15 +395,30 @@ def test_fence_and_unfence_cli_commands(monkeypatch: pytest.MonkeyPatch) -> None
     )
     assert unfenced.exit_code == 0, unfenced.exception
     assert "Unfenced GPU 3 (GPU-abc)" in unfenced.stdout
+    retained = runner.invoke(
+        command.cli,
+        ["unfence", "GPU-abc", "--owner", "watchdog", "--socket", "/tmp/admin.sock"],
+    )
+    assert retained.exit_code == 0, retained.exception
+    assert "remains fenced by operator" in retained.stdout
 
     missing = runner.invoke(command.cli, ["fence", "--socket", "/tmp/admin.sock"])
     assert missing.exit_code != 0
     assert "Specify a GPU" in missing.stderr
 
     assert calls == [
-        ("/tmp/admin.sock", "fence", {"gpu": "3", "reason": "ecc error"}),
-        ("/tmp/admin.sock", "fence", {"gpu": "GPU-abc", "reason": ""}),
-        ("/tmp/admin.sock", "unfence", {"gpu": "GPU-abc"}),
+        (
+            "/tmp/admin.sock",
+            "fence",
+            {"gpu": "3", "reason": "ecc error", "owner": "operator"},
+        ),
+        (
+            "/tmp/admin.sock",
+            "fence",
+            {"gpu": "GPU-abc", "reason": "", "owner": "operator"},
+        ),
+        ("/tmp/admin.sock", "unfence", {"gpu": "GPU-abc", "owner": "operator"}),
+        ("/tmp/admin.sock", "unfence", {"gpu": "GPU-abc", "owner": "watchdog"}),
     ]
 
 

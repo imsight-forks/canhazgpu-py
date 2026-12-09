@@ -32,6 +32,7 @@ from .state import (
     ROLE_PRIORITIES,
     RUN_QUALITIES,
     ContentionEvent,
+    DeviceFence,
     DevicePin,
     DeviceStateRecord,
     History,
@@ -66,6 +67,7 @@ _ADMIN_ONLY_METHODS: frozenset[str] = frozenset(
         "pool_unpin",
         "fence",
         "unfence",
+        "verify_grant",
     }
 )
 
@@ -93,6 +95,15 @@ def _ids(value: Any) -> tuple[int, ...]:
     if len(set(ids)) != len(ids):
         raise ReservationError("duplicate GPU IDs")
     return ids
+
+
+def _fence_owner(params: dict[str, Any]) -> str:
+    owner = params.get("owner", "operator")
+    if not isinstance(owner, str) or not owner.strip() or len(owner.strip()) > 128:
+        raise ReservationError(
+            "Fence owner must be a non-empty string of at most 128 characters"
+        )
+    return owner.strip()
 
 
 def _pool(state: State) -> Pool:
@@ -347,6 +358,22 @@ def _cap_remaining(state: State, pool: Pool, waiter_request_id: str = "") -> int
     return max(0, pool.max_gpus - other_leases - own_partials)
 
 
+def _matches_candidate(
+    pool: Pool, request: Request, peer: Peer, device: GPUObservation
+) -> bool:
+    uuid = device.identity
+    pin = pool.pins.get(uuid)
+    return (
+        pool.is_member(device.index, uuid)
+        and (request.eligible_uuids is None or uuid in request.eligible_uuids)
+        and uuid not in request.exclude_uuids
+        and (
+            pin is None
+            or pin.matches(role=request.role, owner_user=peer.user, label=request.label)
+        )
+    )
+
+
 def _available(
     state: State,
     request: Request,
@@ -382,16 +409,8 @@ def _available(
             continue
         if device.identity in leased_uuids:
             continue
-        if not pool.is_member(index, device.identity):
-            continue
-        if (
-            device.identity in request.exclude_uuids
-            or device.identity in extra_exclude_uuids
-        ):
-            continue
-        pin = pool.pins.get(device.identity)
-        if pin is not None and not pin.matches(
-            role=request.role, owner_user=peer.user, label=request.label
+        if device.identity in extra_exclude_uuids or not _matches_candidate(
+            pool, request, peer, device
         ):
             continue
         rec = state.device_states.get(device.identity)
@@ -609,6 +628,7 @@ def _status(
                 "status": "FENCED",
                 "device_state": "FENCED",
                 "fence_reason": rec.fence_reason,
+                "fence_owners": sorted(rec.fences),
             }
             if identity:
                 fenced_result["uuid"] = identity
@@ -905,6 +925,32 @@ class Engine:
                 f"conflicting gpu count ({count}) and gpu ids (count: {explicit_len})"
             )
         requested_size = explicit_len or count
+        eligible_uuids: tuple[str, ...] | None = None
+        if "eligible_uuids" in params:
+            raw_eligible = params["eligible_uuids"]
+            if explicit_len:
+                raise ReservationError("eligible_uuids requires count-based selection")
+            if (
+                not isinstance(raw_eligible, (list, tuple))
+                or not raw_eligible
+                or any(
+                    not isinstance(item, str)
+                    or not item.strip()
+                    or item.strip().isdecimal()
+                    for item in raw_eligible
+                )
+            ):
+                raise ReservationError(
+                    "eligible_uuids must be a non-empty list of GPU UUIDs"
+                )
+            eligible_uuids = _resolve_ref_list(
+                raw_eligible,
+                devices or {},
+                "eligible_uuids",
+                allow_unobserved_uuid=True,
+            )
+            if count > len(eligible_uuids):
+                raise ReservationError("GPU count exceeds the eligible_uuids allowlist")
         legacy_indexed = (
             pool.eligible_uuids is None
             and not pool.eligible_all
@@ -985,6 +1031,7 @@ class Engine:
             idle_profile=typed_profile,
             exclude_uuids=exclude_uuids,
             uuids=uuids,
+            eligible_uuids=eligible_uuids,
         )
 
     def _validate_target_policy(
@@ -1100,6 +1147,9 @@ class Engine:
                 or devices[index].identity in skip_clean_uuids
                 or self.signals.member_error(state, index, devices[index]) is not None
                 or devices[index].identity != state.leases[index].device
+                or not _matches_candidate(
+                    pool, waiter.request, waiter.owner, devices[index]
+                )
                 or (
                     (rec := state.device_states.get(devices[index].identity))
                     is not None
@@ -1583,12 +1633,30 @@ class Engine:
                         return _reply(
                             replace(outcome, state="expired", ids=(), uuids=(), grant="")
                         )
+                    if (
+                        outcome.state == "granted"
+                        and request.eligible_uuids is not None
+                        and (
+                            not outcome.uuids
+                            or not set(outcome.uuids).issubset(request.eligible_uuids)
+                        )
+                    ):
+                        raise ReservationError(
+                            "Existing grant is outside eligible_uuids"
+                        )
                     return _reply(outcome)
                 if pool.desired_state != "active":
                     raise ReservationError("GPU pool is stopped or draining")
                 if waiter := state.queue.get(request_id):
                     if not _matches_process(waiter.owner, peer):
                         raise ReservationError("Queue entry is owned by another process")
+                    if request.eligible_uuids is not None and (
+                        set(request.eligible_uuids)
+                        != set(waiter.request.eligible_uuids or ())
+                    ):
+                        raise ReservationError(
+                            "Cannot change eligible_uuids for a queued request"
+                        )
                     waiter = replace(waiter, heartbeat=now)
                     state.queue[request_id] = waiter
                     pending_clean_queued = self._advance(
@@ -1937,7 +2005,52 @@ class Engine:
             self.tick()
         return {"active": bool(leases)}
 
+    def _verify_grant(self, params: dict[str, Any]) -> dict[str, bool]:
+        grant = params.get("grant")
+        uuid = params.get("gpu_uuid")
+        pid = params.get("pid")
+        start = params.get("start_ticks")
+        boot = params.get("boot_id")
+        if (
+            not isinstance(grant, str)
+            or not grant
+            or not isinstance(uuid, str)
+            or not uuid
+            or type(pid) is not int
+            or pid <= 0
+            or type(start) is not int
+            or start <= 0
+            or not isinstance(boot, str)
+            or not boot
+        ):
+            return {"verified": False}
+        state = self.store.snapshot()
+        record = state.device_states.get(uuid)
+        if state.pool is None or (
+            record is not None and record.status in {"FENCED", "EXTERNAL_BUSY"}
+        ):
+            return {"verified": False}
+        now = self._clock()
+        return {
+            "verified": any(
+                lease.grant == grant
+                and lease.device == uuid
+                and lease.kind == "run"
+                and lease.role == "judge"
+                and lease.clean_vram
+                and lease.idle_profile == "strict"
+                and not lease.partial
+                and not lease.released
+                and (lease.expires is None or now < lease.expires)
+                and (lease.owner.pid, lease.owner.start, lease.owner.boot)
+                == (pid, start, boot)
+                and self._alive(lease.owner) is True
+                for lease in state.leases.values()
+            )
+        }
+
     def _fence(self, params: dict[str, Any], peer: Peer) -> dict[str, Any]:
+        owner = _fence_owner(params)
         snapshot = self.store.snapshot()
         pool = _pool(snapshot)
         raw_gpu = params.get("gpu", params.get("gpu_uuid", params.get("gpu_id")))
@@ -1957,29 +2070,34 @@ class Engine:
             known_uuids=known_uuids,
             allow_unobserved_uuid=False,
         )
-        self.signals.release_device(pool, uuid)
         now = self._clock()
         with self.store.transaction() as state:
             if state.pool != pool:
                 raise ReservationError("GPU pool changed while fencing device")
-            state.device_states[uuid] = DeviceStateRecord(
+            current = state.device_states.get(uuid)
+            fences = (
+                dict(current.fences) if current and current.status == "FENCED" else {}
+            )
+            fences[owner] = DeviceFence(reason, now, peer.user)
+            record = DeviceStateRecord(
                 uuid=uuid,
                 status="FENCED",
-                external_busy_until=None,
-                clean_scans=0,
-                fence_reason=reason,
-                fenced_at=now,
-                fenced_by=peer.user,
                 updated_at=now,
+                fences=fences,
             )
+            state.device_states[uuid] = record
             if index is not None and index in state.signals:
                 state.signals[index] = replace(
                     state.signals[index],
-                    actual_bytes=0,
                     ready=False,
                     observed_at=now,
                 )
-        self.signals.notify()
+        # Commit the fence before releasing the signal so a failed driver
+        # cleanup still leaves the GPU unavailable to other callers.
+        try:
+            self.signals.release_device(pool, uuid)
+        finally:
+            self.signals.notify()
         return {
             "gpu_uuid": uuid,
             "gpu_id": index,
@@ -1987,9 +2105,12 @@ class Engine:
             "reason": reason,
             "fenced_at": _timestamp(now),
             "fenced_by": peer.user,
+            "owner": owner,
+            "fence_owners": sorted(record.fences),
         }
 
     def _unfence(self, params: dict[str, Any]) -> dict[str, Any]:
+        owner = _fence_owner(params)
         snapshot = self.store.snapshot()
         pool = _pool(snapshot)
         raw_gpu = params.get("gpu", params.get("gpu_uuid", params.get("gpu_id")))
@@ -2012,16 +2133,30 @@ class Engine:
             if state.pool != pool:
                 raise ReservationError("GPU pool changed while unfencing device")
             current = state.device_states.get(uuid)
-            if current is None or current.status == "FENCED":
-                state.device_states[uuid] = DeviceStateRecord(
-                    uuid=uuid, status="IDLE", updated_at=now
-                )
-        self.signals.notify()
-        self.tick()
+            if current and current.status == "FENCED" and owner in current.fences:
+                remaining = dict(current.fences)
+                del remaining[owner]
+                if remaining:
+                    current = replace(current, fences=remaining, updated_at=now)
+                else:
+                    has_lease = any(
+                        lease.device == uuid for lease in state.leases.values()
+                    )
+                    current = DeviceStateRecord(
+                        uuid=uuid,
+                        status="LEASED" if has_lease else "IDLE",
+                        updated_at=now,
+                    )
+                state.device_states[uuid] = current
+        if current is None or current.status != "FENCED":
+            self.signals.notify()
+            self.tick()
         return {
             "gpu_uuid": uuid,
             "gpu_id": index,
-            "status": "IDLE",
+            "status": current.status if current else "IDLE",
+            "owner": owner,
+            "fence_owners": sorted(current.fences) if current else [],
         }
 
     def _report_contention(
@@ -2424,6 +2559,8 @@ class Engine:
             return self._fence(params, peer)
         if method == "unfence":
             return self._unfence(params)
+        if method == "verify_grant":
+            return self._verify_grant(params)
         if method == "report_contention":
             return self._report_contention(params, socket_scope=socket_scope)
         if method == "wait_idle":

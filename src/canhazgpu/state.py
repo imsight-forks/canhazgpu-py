@@ -98,6 +98,25 @@ class DevicePin:
 
 
 @dataclass(frozen=True)
+class DeviceFence:
+    """One owner's independent hold on a physical GPU.
+
+    Parameters
+    ----------
+    reason : str
+        Reason the owner withheld the GPU.
+    fenced_at : float | None
+        Epoch timestamp when the owner last placed the fence, if known.
+    fenced_by : str
+        OS username of the operator process that placed the fence.
+    """
+
+    reason: str
+    fenced_at: float | None
+    fenced_by: str
+
+
+@dataclass(frozen=True)
 class DeviceStateRecord:
     """Persisted per-GPU operational state keyed by canonical device UUID.
 
@@ -122,6 +141,9 @@ class DeviceStateRecord:
         OS username that fenced the device.
     updated_at : float, optional
         Epoch timestamp of the last state transition.
+    fences : dict[str, DeviceFence], optional
+        Independent fence records keyed by owner. Older fenced records with
+        only the scalar fields are attributed to the operator owner.
     """
 
     uuid: str
@@ -132,6 +154,7 @@ class DeviceStateRecord:
     fenced_at: float | None = None
     fenced_by: str = ""
     updated_at: float = 0.0
+    fences: dict[str, DeviceFence] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.uuid, str) or not self.uuid:
@@ -150,6 +173,17 @@ class DeviceStateRecord:
             or not math.isfinite(self.fenced_at)
         ):
             raise ValueError("fenced_at must be a finite timestamp or None")
+        if self.status == "FENCED":
+            fences = self.fences or {
+                "operator": DeviceFence(
+                    self.fence_reason, self.fenced_at, self.fenced_by
+                )
+            }
+            primary = fences.get("operator") or fences[min(fences)]
+            object.__setattr__(self, "fences", fences)
+            object.__setattr__(self, "fence_reason", primary.reason)
+            object.__setattr__(self, "fenced_at", primary.fenced_at)
+            object.__setattr__(self, "fenced_by", primary.fenced_by)
 
 
 @dataclass(frozen=True)
@@ -416,6 +450,7 @@ class Request:
     idle_profile: IdleProfile = "normal"
     exclude_uuids: tuple[str, ...] = ()
     uuids: tuple[str, ...] = ()
+    eligible_uuids: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.ids, list):
@@ -428,6 +463,12 @@ class Request:
         uuids = _normalize_uuid_tuple(self.uuids, "uuids", allow_none=False)
         assert uuids is not None
         object.__setattr__(self, "uuids", uuids)
+        eligible = _normalize_uuid_tuple(
+            self.eligible_uuids, "eligible_uuids", allow_none=True
+        )
+        if eligible is not None and (not eligible or self.ids or self.uuids):
+            raise ValueError("eligible_uuids requires non-empty count-based selection")
+        object.__setattr__(self, "eligible_uuids", eligible)
         if self.role not in ALL_ROLES:
             raise ValueError(f"Unknown request role {self.role!r}")
         if type(self.priority) is not int:
@@ -623,6 +664,13 @@ def _decode_record[Record: (Lease, Waiter, History, Outcome)](
     return kind(**row)
 
 
+def _decode_device_state(row: dict[str, Any]) -> DeviceStateRecord:
+    fences = {
+        owner: DeviceFence(**fence) for owner, fence in row.get("fences", {}).items()
+    }
+    return DeviceStateRecord(**(row | {"fences": fences}))
+
+
 def _load(connection: sqlite3.Connection) -> State:
     state = State()
     for bucket, key, data in connection.execute(
@@ -643,7 +691,7 @@ def _load(connection: sqlite3.Connection) -> State:
         elif bucket == "signal":
             state.signals[int(key)] = SignalObservation(**json.loads(data))
         elif bucket == "device_state":
-            state.device_states[key] = DeviceStateRecord(**json.loads(data))
+            state.device_states[key] = _decode_device_state(json.loads(data))
         else:
             raise sqlite3.DatabaseError(f"Unknown pool record type {bucket!r}")
     return state

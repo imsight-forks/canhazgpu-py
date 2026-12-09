@@ -23,6 +23,7 @@ from canhazgpu.service import (
     status,
     stop,
 )
+from canhazgpu.state import boot_id, proc_start
 
 
 def settings_at(root: Path) -> Settings:
@@ -255,6 +256,7 @@ def test_dual_socket_trust_boundaries_and_permissions(tmp_path: Path) -> None:
             ("pool_unpin", {"gpu": 2}),
             ("fence", {"gpu": 0, "reason": "spoofed"}),
             ("unfence", {"gpu": 0}),
+            ("verify_grant", {}),
         ):
             with pytest.raises(ServiceError, match="Client socket is not authorized"):
                 call(str(client_sock), method, **params)
@@ -330,6 +332,33 @@ def test_dual_socket_trust_boundaries_and_permissions(tmp_path: Path) -> None:
         unfenced = call(str(admin_sock), "unfence", gpu=0)
         assert unfenced["status"] == "IDLE"
         assert call(str(admin_sock), "release", ids=[2]) == {"ids": [2]}
+
+        run = call(
+            str(admin_sock),
+            "claim",
+            request_id="judge-run",
+            count=1,
+            eligible_uuids=["fake:1"],
+            kind="run",
+            role="judge",
+            clean_vram=True,
+            idle_profile="strict",
+        )
+        assert run["uuids"] == ["fake:1"]
+        verification = {
+            "grant": run["grant"],
+            "gpu_uuid": "fake:1",
+            "pid": os.getpid(),
+            "start_ticks": proc_start(os.getpid()),
+            "boot_id": boot_id(),
+        }
+        assert call(str(admin_sock), "verify_grant", **verification) == {
+            "verified": True
+        }
+        assert call(str(admin_sock), "complete", grant=run["grant"]) == {"active": True}
+        assert call(str(admin_sock), "verify_grant", **verification) == {
+            "verified": False
+        }
 
         # Restart replays client_socket from launch record and cleans up both sockets on stop.
         restarted = restart(settings, {})

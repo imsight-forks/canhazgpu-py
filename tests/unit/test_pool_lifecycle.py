@@ -587,6 +587,30 @@ def test_fence_drops_standby_signal_and_prevents_resignaling_until_unfence(
     assert grant["ids"] == [0]
 
 
+def test_fence_persists_when_signal_release_fails(tmp_path: Path) -> None:
+    class DriverFailure(SignalManager):
+        def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+            if requested_bytes == 0:
+                raise SignalError("driver release failed")
+            return super().resize(provider, identity, requested_bytes)
+
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store, manager=DriverFailure())
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(engine, "pool_create", gpus=1, provider="fake", signal_bytes=512 * MIB)
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert signals.actual_bytes("fake", "fake:0") == 512 * MIB
+
+    with pytest.raises(SignalError, match="driver release failed"):
+        operation(engine, "fence", gpu="fake:0", owner="watchdog")
+
+    assert store.snapshot().device_states["fake:0"].status == "FENCED"
+    assert (
+        operation(engine, "claim", request_id="hold", nonblock=True)["state"] == "busy"
+    )
+
+
 def test_queued_clean_vram_waiter_receives_verified_clean_grant_on_tick(
     tmp_path: Path,
 ) -> None:

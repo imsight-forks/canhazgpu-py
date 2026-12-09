@@ -31,6 +31,14 @@ The operator's default launch record is `$XDG_STATE_HOME/canhazgpu/launch.json`,
 
 A failed connection reports the configured endpoint. Restore that service to resume allocation. When the service restarts, it reconciles surviving jobs and uses device evidence before releasing uncertain ownership.
 
+## Host integration socket operations
+
+These operations use the service's newline-delimited JSON protocol. Send an envelope with `version: 1`, `operation`, and `params`.
+
+- Supply `eligible_uuids` with `count` in a `claim` request to select from a non-empty list of physical GPU UUIDs. The service still applies pool membership, exclusions, pins, and clean VRAM checks. Leave out exact selections `ids` and `uuids` when using this list. A pending request retains its original candidate list.
+- Use the admin socket for `verify_grant` with `grant`, `gpu_uuid`, `pid`, `start_ticks`, and `boot_id`. The operation returns only `{"verified": true}` or `{"verified": false}`. A successful verification confirms that the exact live process owns an active judge run lease obtained with strict idle checks and a clean VRAM handoff. The operation reads state without extending the lease.
+- Use the admin socket for `fence` and `unfence` with `gpu_uuid` and an optional `owner` label, plus `reason` when fencing. Use a stable separate owner label for each coordinating subsystem, such as `watchdog`. Omitting it uses `operator`. Removing an owner's fence leaves other owners' fences in force. The `fence_owners` list in status identifies the remaining owners.
+
 ## VRAM signal driver and ownership
 
 An NVIDIA pool with a nonzero signal needs the installed NVIDIA driver and access to the pool's physical GPU UUIDs through `libcuda.so.1`. Each device must support CUDA virtual memory management. The service loads the library when it first allocates a signal, matches the physical UUID to a visible CUDA device, and uses `cuMemCreate` to hold local VRAM in driver-granularity segments. The allocation needs no CUDA context, CUDA toolkit, PyTorch, or companion service. The fake provider simulates the requested byte count, and a disabled signal needs no CUDA library. AMD pools support only a disabled signal. [CUDA Driver API virtual memory management](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VA.html)

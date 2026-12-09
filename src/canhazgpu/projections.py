@@ -34,6 +34,7 @@ class DeviceStatus(TypedDict):
     clean_vram: NotRequired[bool]
     external_busy_until: NotRequired[float | str | None]
     fence_reason: NotRequired[str]
+    fence_owners: NotRequired[list[str]]
     fenced_at: NotRequired[float | str | None]
     fenced_by: NotRequired[str]
     user: NotRequired[str]
@@ -190,7 +191,14 @@ def _device_optional_values(device: DeviceStatus) -> dict[str, object]:
 def _arbiter_device_fields(device: DeviceStatus) -> dict[str, object]:
     """Extract optional arbiter telemetry and state fields when present."""
     extra: dict[str, object] = {}
-    for key in ("uuid", "device_state", "role", "fence_reason", "fenced_by"):
+    for key in (
+        "uuid",
+        "device_state",
+        "role",
+        "fence_reason",
+        "fenced_by",
+        "fence_owners",
+    ):
         value = device.get(key)
         if value:
             extra[key] = value
