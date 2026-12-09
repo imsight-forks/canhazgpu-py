@@ -110,7 +110,16 @@ def test_pool_commands_under_both_names(executable: str) -> None:
     result = runner.invoke(command.cli, ["pool", "--help"], prog_name=executable)
     assert result.exit_code == 0
     assert f"Usage: {executable} pool " in result.stdout
-    for operation in ("create", "start", "set", "status", "stop", "delete"):
+    for operation in (
+        "create",
+        "start",
+        "set",
+        "pin",
+        "unpin",
+        "status",
+        "stop",
+        "delete",
+    ):
         result = runner.invoke(
             command.cli, ["pool", operation, "--help"], prog_name=executable
         )
@@ -346,3 +355,159 @@ def test_status_reports_observations_and_preserves_json(
     assert data.exit_code == 0, data.exception
     assert json.loads(data.stdout) == snapshot
     assert requests == [("/tmp/pool.sock", "pool_status", {})] * 2
+
+
+def test_pool_membership_standby_and_pin_cli_options(
+    tmp_path: Path,
+    snapshot: PoolStatus,
+    requests: list[tuple[str, str, dict[str, object]]],
+) -> None:
+    snapshot.update(
+        phase="active",
+        desired_state="active",
+        eligible_all=True,
+        excluded_uuids=["GPU-7"],
+        max_gpus=5,
+        standby_gpus=2,
+        pins={"GPU-5": {"role": "judge", "owner": None}},
+    )
+    snapshot["devices"][0].update(
+        device_state="STANDBY",
+        pin={"role": "judge", "owner": None},
+    )
+    runner = CliRunner()
+    base = ["pool", "--socket", "/tmp/pool.sock"]
+
+    created = runner.invoke(
+        command.cli,
+        [
+            *base,
+            "create",
+            "--provider",
+            "nvidia",
+            "--eligible-gpus",
+            "all",
+            "--excluded-gpus",
+            "7",
+            "--max-gpus",
+            "5",
+            "--standby-gpus",
+            "2",
+            "--signal-vram",
+            "512MiB",
+        ],
+    )
+    assert created.exit_code == 0, created.exception
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_create",
+        {
+            "provider": "nvidia",
+            "signal_bytes": 536870912,
+            "eligible_gpus": "all",
+            "excluded_gpus": ["7"],
+            "max_gpus": 5,
+            "standby_gpus": 2,
+        },
+    )
+    assert "Eligible GPUs: all" in created.stdout
+    assert "Excluded GPUs: GPU-7" in created.stdout
+    assert "Max GPUs: 5" in created.stdout
+    assert "Standby GPUs: 2" in created.stdout
+    assert "Pins: GPU-5 (role=judge)" in created.stdout
+    assert "state=STANDBY" in created.stdout
+
+    # Chaotic opportunistic mode with --eligible alias and --standby-gpus 0.
+    chaotic = runner.invoke(
+        command.cli,
+        [
+            *base,
+            "create",
+            "--eligible",
+            "0,2",
+            "--excluded",
+            "7",
+            "--standby-gpus",
+            "0",
+        ],
+    )
+    assert chaotic.exit_code == 0, chaotic.exception
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_create",
+        {
+            "provider": "",
+            "signal_bytes": 0,
+            "eligible_gpus": ["0", "2"],
+            "excluded_gpus": ["7"],
+            "standby_gpus": 0,
+        },
+    )
+
+    # pool set updates only supplied arbiter fields and supports clearing max_gpus.
+    updated = runner.invoke(
+        command.cli,
+        [*base, "set", "--max-gpus", "none", "--standby-gpus", "0"],
+    )
+    assert updated.exit_code == 0, updated.exception
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_set",
+        {"max_gpus": None, "standby_gpus": 0},
+    )
+
+    # pool pin / unpin support positional and --gpu syntax.
+    pinned = runner.invoke(
+        command.cli, [*base, "pin", "5", "--role", "judge", "--owner", "eval-1"]
+    )
+    assert pinned.exit_code == 0, pinned.exception
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_pin",
+        {"gpu": "5", "role": "judge", "owner": "eval-1"},
+    )
+    pinned_flag = runner.invoke(
+        command.cli, [*base, "pin", "--gpu", "GPU-1", "--owner", "agent-t01", "--json"]
+    )
+    assert pinned_flag.exit_code == 0, pinned_flag.exception
+    assert json.loads(pinned_flag.stdout) == snapshot
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_pin",
+        {"gpu": "GPU-1", "role": None, "owner": "agent-t01"},
+    )
+    unpinned = runner.invoke(command.cli, [*base, "unpin", "5"])
+    assert unpinned.exit_code == 0, unpinned.exception
+    assert requests.pop() == ("/tmp/pool.sock", "pool_unpin", {"gpu": "5"})
+
+    missing_pin_target = runner.invoke(command.cli, [*base, "pin", "5"])
+    assert missing_pin_target.exit_code != 0
+    assert "Specify --role, --owner" in missing_pin_target.stderr
+
+    # YAML config file aliases (`eligible`, `excluded`, `max-gpus`, `standby-gpus`).
+    cfg = tmp_path / "arbiter.yaml"
+    cfg.write_text(
+        "pool:\n"
+        "  create:\n"
+        "    provider: fake\n"
+        "    gpus: 4\n"
+        "    eligible: all\n"
+        "    excluded: [3]\n"
+        "    max-gpus: 3\n"
+        "    standby-gpus: 1\n"
+    )
+    from_file = runner.invoke(command.cli, [*base, "create", "--config", str(cfg)])
+    assert from_file.exit_code == 0, from_file.exception
+    assert requests.pop() == (
+        "/tmp/pool.sock",
+        "pool_create",
+        {
+            "provider": "fake",
+            "signal_bytes": 0,
+            "gpus": 4,
+            "eligible_gpus": "all",
+            "excluded_gpus": ["3"],
+            "max_gpus": 3,
+            "standby_gpus": 1,
+        },
+    )

@@ -3,18 +3,27 @@
 import json
 import os
 import pty
+import pwd
 import select
 import signal
+import socket
+import socketserver
+import struct
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from canhazgpu import supervisor
+from canhazgpu.providers import GPUObservation, GPUProcess
+from canhazgpu.reservations import Engine
+from canhazgpu.state import Peer, SQLiteStore, boot_id, proc_start
 
 
 @pytest.fixture
@@ -239,3 +248,475 @@ def test_timeout_escalates_against_a_verified_child(
                 workload.kill()
             if fd is not None:
                 os.close(fd)
+
+
+@contextmanager
+def _controllable_engine_socket(
+    tmp_path: Path,
+    probe: Callable[[str, int], dict[int, GPUObservation]],
+) -> Iterator[tuple[list[str], Engine]]:
+    """Serve a real Engine + SQLiteStore over a real Unix socket with a controllable probe."""
+    sock_path = tmp_path / "arbiter.sock"
+    db_path = tmp_path / "arbiter.sqlite3"
+    store = SQLiteStore(db_path)
+    engine = Engine(store, 1024, probe=probe)
+    lock = threading.RLock()
+    boot = boot_id()
+
+    class _Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            line = self.rfile.readline(1024 * 1024)
+            if not line:
+                return
+            pid, uid, _ = struct.unpack(
+                "3i",
+                self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+            )
+            envelope = json.loads(line)
+            method = envelope["operation"]
+            params = envelope["params"]
+            try:
+                with lock:
+                    if method == "health":
+                        result: Any = {"running": True, "initialized": True}
+                    else:
+                        if method == "acquire":
+                            method = "claim"
+                        start_tick = proc_start(pid)
+                        assert start_tick is not None
+                        user = pwd.getpwuid(uid).pw_name
+                        result = engine.dispatch(
+                            method,
+                            params,
+                            Peer(uid, pid, start_tick, boot, user),
+                            socket_scope="admin",
+                        )
+                reply: dict[str, Any] = {"version": 1, "ok": True, "result": result}
+            except (RuntimeError, ValueError, TypeError, KeyError, OSError) as exc:
+                reply = {"version": 1, "ok": False, "error": str(exc)}
+            self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+    server = socketserver.ThreadingUnixStreamServer(str(sock_path), _Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    command = [
+        sys.executable,
+        "-m",
+        "canhazgpu.cli",
+        "--socket",
+        str(sock_path),
+        "--launch-path",
+        str(tmp_path / "launch.json"),
+    ]
+    try:
+        yield command, engine
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
+def test_clean_run_receipt_history_quality_and_admin_ops(
+    pool_cli: list[str], tmp_path: Path
+) -> None:
+    receipt_path = tmp_path / "clean-receipt.json"
+    result = _cli(
+        pool_cli,
+        "run",
+        "--gpus",
+        "1",
+        "--receipt-path",
+        str(receipt_path),
+        "--",
+        sys.executable,
+        "-c",
+        "print('clean-ok')",
+    )
+    assert "clean-ok" in result.stdout
+    receipt = json.loads(receipt_path.read_text())
+    assert receipt["quality"] == "good"
+    assert receipt["post_action"] == "none"
+    assert receipt["exit_code"] == 0
+    assert len(receipt["attempts"]) == 1
+    assert receipt["attempts"][0]["contention"]["event_count"] == 0
+
+    report = json.loads(_cli(pool_cli, "report", "--json").stdout)
+    assert report["good_runs"] >= 1
+    assert report["degraded_runs"] == 0
+    assert any(row["quality"] == "good" for row in report["history"])
+
+    # Exercise pool pin/unpin and fence/unfence end-to-end through the CLI.
+    pinned = json.loads(_cli(pool_cli, "pool", "pin", "1", "--role", "judge", "--json").stdout)
+    assert pinned["pins"]["fake:1"] == {"role": "judge", "owner": None}
+    fenced = json.loads(_cli(pool_cli, "fence", "1", "--reason", "check", "--json").stdout)
+    assert fenced["status"] == "FENCED"
+    statuses = json.loads(_cli(pool_cli, "status", "--json").stdout)
+    gpu1 = next(row for row in statuses if row["gpu_id"] == 1)
+    assert gpu1["status"] == "FENCED"
+    assert gpu1["device_state"] == "FENCED"
+    assert gpu1["fence_reason"] == "check"
+    unfenced = json.loads(_cli(pool_cli, "unfence", "1", "--json").stdout)
+    assert unfenced["status"] == "IDLE"
+    unpinned = json.loads(_cli(pool_cli, "pool", "unpin", "1", "--json").stdout)
+    assert "fake:1" not in unpinned["pins"]
+
+
+def test_end_to_end_find_another_gpu_and_non_interrupting_contention(
+    tmp_path: Path,
+) -> None:
+    contended_gpu0 = True
+
+    def dynamic_probe(_provider: str, count: int) -> dict[int, GPUObservation]:
+        return {
+            0: GPUObservation(
+                0,
+                "fake:0",
+                "Fake",
+                "Fake GPU",
+                memory=256 if contended_gpu0 else 0,
+                processes=(
+                    (GPUProcess(999999, "external-probe", "stranger", 256),)
+                    if contended_gpu0
+                    else ()
+                ),
+                utilization=88 if contended_gpu0 else 0,
+            ),
+            1: GPUObservation(1, "fake:1", "Fake", "Fake GPU", memory=0, utilization=0),
+        }
+
+    with _controllable_engine_socket(tmp_path, dynamic_probe) as (cmd, _engine):
+        # Start with GPU 0 clean so attempt 1 claims GPU 0.
+        contended_gpu0 = False
+        _cli(cmd, "admin", "--gpus", "2", "--provider", "fake")
+        attempt_log = tmp_path / "attempts.log"
+        started_marker = tmp_path / "attempt1-started"
+        continue_marker = tmp_path / "attempt1-continue"
+        receipt_path = tmp_path / "find-another-receipt.json"
+
+        child = (
+            "import os, pathlib, signal, sys, time\n"
+            "gpu = os.environ['CUDA_VISIBLE_DEVICES']\n"
+            "got = []\n"
+            "signal.signal(signal.SIGINT, lambda *_: got.append('INT'))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: got.append('TERM'))\n"
+            "log = pathlib.Path(sys.argv[1])\n"
+            "if gpu == '0':\n"
+            "    pathlib.Path(sys.argv[2]).touch()\n"
+            "    while not pathlib.Path(sys.argv[3]).exists():\n"
+            "        time.sleep(0.02)\n"
+            "log.write_text((log.read_text() if log.exists() else '') + f'{gpu}:{len(got)}\\n')\n"
+        )
+        proc = subprocess.Popen(
+            [
+                *cmd,
+                "run",
+                "--gpus",
+                "1",
+                "--on-contention",
+                "find_another_gpu",
+                "--max-retries",
+                "1",
+                "--receipt-path",
+                str(receipt_path),
+                "--",
+                sys.executable,
+                "-c",
+                child,
+                str(attempt_log),
+                str(started_marker),
+                str(continue_marker),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _await(started_marker.exists)
+            # Inject mid-run foreign contention on GPU 0 while attempt 1 is running.
+            contended_gpu0 = True
+            time.sleep(1.2)
+            assert proc.poll() is None, "supervisor must not kill workload on contention"
+            continue_marker.touch()
+            stdout, stderr = proc.communicate(timeout=15)
+            assert proc.returncode == 0, stderr
+            assert "Reserved 1 GPU(s): [0]" in stdout
+            assert "Reserved 1 GPU(s): [1]" in stdout
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        assert attempt_log.read_text().splitlines() == ["0:0", "1:0"]
+        receipt = json.loads(receipt_path.read_text())
+        assert receipt["quality"] == "good"
+        assert receipt["post_action"] == "find_another_gpu"
+        assert receipt["exit_code"] == 0
+        assert receipt["gpu_ids"] == [1]
+        assert receipt["gpu_uuids"] == ["fake:1"]
+        assert len(receipt["attempts"]) == 2
+        assert receipt["attempts"][0]["quality"] == "degraded"
+        assert receipt["attempts"][0]["gpu_ids"] == [0]
+        assert receipt["attempts"][0]["contention"]["max_foreign_pids"] == 1
+        assert receipt["attempts"][1]["quality"] == "good"
+        assert receipt["attempts"][1]["gpu_ids"] == [1]
+
+        statuses = json.loads(_cli(cmd, "status", "--json").stdout)
+        gpu0 = next(row for row in statuses if row["gpu_id"] == 0)
+        assert gpu0["device_state"] == "EXTERNAL_BUSY"
+
+        report = json.loads(_cli(cmd, "report", "--json").stdout)
+        assert report["degraded_runs"] == 1
+        assert report["good_runs"] == 1
+        assert sorted(row["quality"] for row in report["history"]) == [
+            "degraded",
+            "good",
+        ]
+
+
+def test_end_to_end_ignore_wait_idle_and_wait_and_retry_policies(
+    tmp_path: Path,
+) -> None:
+    foreign_on = {0: False, 1: False}
+
+    def dynamic_probe(_provider: str, _count: int) -> dict[int, GPUObservation]:
+        return {
+            idx: GPUObservation(
+                idx,
+                f"fake:{idx}",
+                "Fake",
+                "Fake GPU",
+                memory=200 if foreign_on[idx] else 0,
+                processes=(
+                    (GPUProcess(888888, "ext", "stranger", 200),)
+                    if foreign_on[idx]
+                    else ()
+                ),
+                utilization=75 if foreign_on[idx] else 0,
+            )
+            for idx in (0, 1)
+        }
+
+    with _controllable_engine_socket(tmp_path, dynamic_probe) as (cmd, _engine):
+        # 0. ignore policy on a 1-GPU pool with a queued high-priority judge waiter:
+        # mid-run contention triggers report_contention BEFORE complete() so the
+        # contested GPU stays EXTERNAL_BUSY and is NOT handed to the queued judge!
+        _cli(cmd, "admin", "--gpus", "1", "--provider", "fake")
+        ig_start = tmp_path / "ig-start"
+        ig_go = tmp_path / "ig-go"
+        ig_log = tmp_path / "ig.log"
+        ig_receipt = tmp_path / "ig-receipt.json"
+        ig_child = (
+            "import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "while not pathlib.Path(sys.argv[2]).exists():\n"
+            "    time.sleep(0.02)\n"
+            "p = pathlib.Path(sys.argv[3])\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'ignored\\n')\n"
+            "sys.exit(11)\n"
+        )
+        ig_proc = subprocess.Popen(
+            [
+                *cmd,
+                "run",
+                "--gpus",
+                "1",
+                "--on-contention",
+                "ignore",
+                "--receipt-path",
+                str(ig_receipt),
+                "--",
+                sys.executable,
+                "-c",
+                ig_child,
+                str(ig_start),
+                str(ig_go),
+                str(ig_log),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        judge_waiter: subprocess.Popen[str] | None = None
+        try:
+            _await(ig_start.exists)
+            judge_waiter = subprocess.Popen(
+                [
+                    *cmd,
+                    "reserve",
+                    "--gpus",
+                    "1",
+                    "--role",
+                    "judge",
+                    "--wait",
+                    "4s",
+                    "--short",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            _await(
+                lambda: bool(
+                    json.loads(_cli(cmd, "queue", "--json").stdout)["entries"]
+                )
+            )
+            foreign_on[0] = True
+            time.sleep(1.1)
+            # Clear external telemetry right before exit so ONLY EXTERNAL_BUSY
+            # quarantine (set before complete) prevents the queued judge from
+            # immediately receiving the contested card on complete().
+            foreign_on[0] = False
+            ig_go.touch()
+            _out, err = ig_proc.communicate(timeout=15)
+            assert ig_proc.returncode == 11, err
+            time.sleep(0.2)
+            assert judge_waiter.poll() is None, (
+                "queued judge must not be granted a GPU quarantined by report_contention"
+            )
+            statuses = json.loads(_cli(cmd, "status", "--json").stdout)
+            assert statuses[0]["device_state"] == "EXTERNAL_BUSY"
+        finally:
+            if ig_proc.poll() is None:
+                ig_proc.kill()
+            if judge_waiter is not None and judge_waiter.poll() is None:
+                judge_waiter.terminate()
+                judge_waiter.wait(timeout=5)
+
+        assert ig_log.read_text().splitlines() == ["ignored"]
+        receipt0 = json.loads(ig_receipt.read_text())
+        assert receipt0["quality"] == "degraded"
+        assert receipt0["post_action"] == "ignore"
+        assert receipt0["exit_code"] == 11
+        assert len(receipt0["attempts"]) == 1
+
+        # 1. wait_idle: attempt 1 on GPU 0 runs degraded while GPU 1 is clean idle;
+        # command is NOT re-executed, wait_idle succeeds via eligible GPU 1.
+        _cli(cmd, "admin", "--gpus", "2", "--provider", "fake", "--force")
+        foreign_on[0] = False
+        foreign_on[1] = True
+        started = tmp_path / "wi-start"
+        go = tmp_path / "wi-go"
+        wi_log = tmp_path / "wi.log"
+        wi_receipt = tmp_path / "wi-receipt.json"
+        child = (
+            "import pathlib, sys, time\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "while not pathlib.Path(sys.argv[2]).exists():\n"
+            "    time.sleep(0.02)\n"
+            "p = pathlib.Path(sys.argv[3])\n"
+            "p.write_text((p.read_text() if p.exists() else '') + 'ran\\n')\n"
+            "sys.exit(9)\n"
+        )
+        proc = subprocess.Popen(
+            [
+                *cmd,
+                "run",
+                "--gpus",
+                "1",
+                "--on-contention",
+                "wait_idle",
+                "--wait",
+                "6s",
+                "--receipt-path",
+                str(wi_receipt),
+                "--",
+                sys.executable,
+                "-c",
+                child,
+                str(started),
+                str(go),
+                str(wi_log),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _await(started.exists)
+            foreign_on[0] = True
+            time.sleep(1.1)
+            go.touch()
+            time.sleep(0.2)
+            # Clear GPU 1 so wait_idle sees clean idle capacity in the pool.
+            foreign_on[1] = False
+            _out, err = proc.communicate(timeout=15)
+            assert proc.returncode == 9, err
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        assert wi_log.read_text().splitlines() == ["ran"]
+        receipt = json.loads(wi_receipt.read_text())
+        assert receipt["quality"] == "degraded"
+        assert receipt["post_action"] == "wait_idle"
+        assert receipt["wait_idle_satisfied"] is True
+        assert receipt["exit_code"] == 9
+        assert len(receipt["attempts"]) == 1
+
+        # 2. wait_and_retry: attempt 1 on GPU 1 is degraded while GPU 0 is EXTERNAL_BUSY;
+        # once GPU 0/1 clears (or another GPU clears), attempt 2 retries cleanly!
+        # Reset pool cleanly for an isolated wait_and_retry check.
+        foreign_on[0] = False
+        foreign_on[1] = False
+        _cli(cmd, "admin", "--gpus", "2", "--provider", "fake", "--force")
+        foreign_on[1] = True
+        wr_start = tmp_path / "wr-start"
+        wr_go = tmp_path / "wr-go"
+        wr_log = tmp_path / "wr.log"
+        wr_receipt = tmp_path / "wr-receipt.json"
+        wr_child = (
+            "import os, pathlib, sys, time\n"
+            "gpu = os.environ['CUDA_VISIBLE_DEVICES']\n"
+            "if gpu == '0':\n"
+            "    pathlib.Path(sys.argv[1]).touch()\n"
+            "    while not pathlib.Path(sys.argv[2]).exists():\n"
+            "        time.sleep(0.02)\n"
+            "p = pathlib.Path(sys.argv[3])\n"
+            "p.write_text((p.read_text() if p.exists() else '') + gpu + '\\n')\n"
+        )
+        proc2 = subprocess.Popen(
+            [
+                *cmd,
+                "run",
+                "--gpus",
+                "1",
+                "--on-contention",
+                "wait_and_retry",
+                "--max-retries",
+                "1",
+                "--wait",
+                "6s",
+                "--receipt-path",
+                str(wr_receipt),
+                "--",
+                sys.executable,
+                "-c",
+                wr_child,
+                str(wr_start),
+                str(wr_go),
+                str(wr_log),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            _await(wr_start.exists)
+            foreign_on[0] = True
+            time.sleep(1.1)
+            wr_go.touch()
+            time.sleep(0.2)
+            # GPU 1 becomes clean idle within the wait budget.
+            foreign_on[1] = False
+            _out, err = proc2.communicate(timeout=15)
+            assert proc2.returncode == 0, err
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+
+        assert wr_log.read_text().splitlines() == ["0", "1"]
+        receipt2 = json.loads(wr_receipt.read_text())
+        assert receipt2["quality"] == "good"
+        assert receipt2["post_action"] == "wait_and_retry"
+        assert receipt2["wait_idle_satisfied"] is True
+        assert len(receipt2["attempts"]) == 2
+        assert [a["quality"] for a in receipt2["attempts"]] == ["degraded", "good"]

@@ -294,3 +294,37 @@ def test_concurrent_resize_serializes_only_same_device(driver: FakeDriver) -> No
     assert manager.owned() == {("nvidia", GPU_B): SEGMENT}
     assert manager.resize("nvidia", GPU_B, 0) == 0
     assert driver.handles == {9000: 17}
+
+
+def test_pause_and_restore_release_and_recreate_cuda_handles(
+    driver: FakeDriver,
+) -> None:
+    manager = SignalManager()
+    assert manager.resize("nvidia", GPU_A, 2 * SEGMENT) == 2 * SEGMENT
+    assert manager.resize("nvidia", GPU_B, SEGMENT) == SEGMENT
+    assert manager.pause("nvidia", GPU_A) == 2 * SEGMENT
+    assert manager.actual("nvidia", GPU_A) == 0
+    assert manager.actual("nvidia", GPU_B) == SEGMENT
+    assert driver.handles == {9000: 17, 3: 42}
+    # Pausing an already-paused device is an idempotent no-op.
+    assert manager.pause("nvidia", GPU_A) == 0
+    # Restore re-allocates GPU_A cleanly.
+    assert manager.restore("nvidia", GPU_A, 2 * SEGMENT) == 2 * SEGMENT
+    assert manager.actual("nvidia", GPU_A) == 2 * SEGMENT
+    assert manager.pause("nvidia", GPU_A) == 2 * SEGMENT
+    assert manager.pause("nvidia", GPU_B) == SEGMENT
+    assert driver.handles == {9000: 17}
+
+
+def test_pause_without_allocation_never_loads_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_load(path: str) -> None:
+        pytest.fail(f"Loaded {path} during pause of unallocated GPU")
+
+    monkeypatch.setattr(ctypes, "CDLL", unexpected_load)
+    manager = SignalManager()
+    assert manager.pause("nvidia", GPU_A) == 0
+    assert manager.restore("fake", "fake:0", 64) == 64
+    assert manager.pause("fake", "fake:0") == 64
+    assert manager.actual("fake", "fake:0") == 0

@@ -57,7 +57,12 @@ def _demo_status(host: str = "localhost") -> list[DeviceStatus]:
     for index in range(count):
         gpu: DeviceStatus = {
             "gpu_id": index,
+            "uuid": f"GPU-demo-{host}-{index}",
             "status": "AVAILABLE",
+            "device_state": "STANDBY",
+            "utilization": 0,
+            "memory_used_mib": 512,
+            "signal_mib": 512,
             "provider": "NVIDIA",
             "gpu_model": (
                 ("H100", "A100", "RTX 4090")[host_offset % 3]
@@ -70,6 +75,11 @@ def _demo_status(host: str = "localhost") -> list[DeviceStatus]:
             gpu["validation_info"] = "[validated: 45MB used]"
         else:
             gpu["status"] = "IN_USE"
+            gpu["device_state"] = "LEASED"
+            gpu["role"] = "judge" if index == 0 else "agent"
+            gpu["priority"] = 100 if index == 0 else 50
+            gpu["utilization"] = 72
+            gpu["memory_used_mib"] = 8000 + index * 1000
             gpu["user"] = names[(index + host_offset - 1) % len(names)]
             gpu["duration"] = (30 + index * 15) * 60
             gpu["validation_info"] = (
@@ -99,16 +109,25 @@ def _demo_pool() -> dict[str, object]:
         "gpus": _DEMO_LOCAL_GPUS,
         "provider": "nvidia",
         "draining_reservations": 0,
+        "eligible_all": True,
+        "excluded_uuids": [],
+        "max_gpus": _DEMO_LOCAL_GPUS,
+        "standby_gpus": _DEMO_LOCAL_GPUS,
+        "pins": {},
         "devices": [
             {
                 "gpu_id": index,
-                "uuid": None,
+                "uuid": f"GPU-demo-localhost-{index}",
                 "actual_signal_bytes": requested_bytes
                 if index
                 else requested_bytes // 2,
                 "ready": index != 0,
                 "observed_at": observed_at,
                 "error": None if index else "Simulated allocation failure",
+                "device_state": "STANDBY" if index else "IDLE",
+                "pin": None,
+                "fence_reason": None,
+                "external_busy_until": None,
             }
             for index in range(_DEMO_LOCAL_GPUS)
         ],
@@ -123,6 +142,8 @@ def _demo_queue() -> QueueSnapshot:
                 "id": "demo-queue-1",
                 "user": "alice",
                 "actual_user": "alice",
+                "role": "judge",
+                "priority": 100,
                 "requested_count": 4,
                 "allocated_gpus": [0, 1],
                 "reservation_type": "run",
@@ -134,6 +155,8 @@ def _demo_queue() -> QueueSnapshot:
                 "id": "demo-queue-2",
                 "user": "bob",
                 "actual_user": "bob",
+                "role": "agent",
+                "priority": 50,
                 "requested_count": 2,
                 "allocated_gpus": [],
                 "reservation_type": "manual",
@@ -282,11 +305,15 @@ def create_app(
                         "user": "alice",
                         "duration_seconds": 10800,
                         "reservation_type": "run",
+                        "role": "judge",
+                        "quality": "good",
                     },
                     {
                         "user": "bob",
                         "duration_seconds": 7200,
                         "reservation_type": "manual",
+                        "role": "agent",
+                        "quality": "good",
                     },
                 ],
                 "devices": _demo_status(selected),

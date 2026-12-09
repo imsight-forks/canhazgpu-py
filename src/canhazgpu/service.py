@@ -6,6 +6,7 @@ import grp
 import json
 import os
 import pwd
+import selectors
 import signal
 import socket
 import socketserver
@@ -18,13 +19,14 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from .config import Settings
+    from .state import SocketScope
 
 DEFAULT_SOCKET = "/run/canhazgpu/control.sock"
 _PROTOCOL = 1
@@ -148,10 +150,20 @@ def start(settings: Settings) -> dict[str, Any]:
     settings = replace(
         settings,
         socket=str(Path(settings.socket).absolute()),
+        client_socket=(
+            str(Path(settings.client_socket).absolute())
+            if settings.client_socket
+            else None
+        ),
         db_path=str(Path(settings.db_path).absolute()),
         launch_path=str(Path(settings.launch_path).absolute()),
         log_path=str(Path(settings.log_path).absolute()) if settings.log_path else None,
     )
+    if (
+        settings.client_socket is not None
+        and Path(settings.client_socket).resolve() == Path(settings.socket).resolve()
+    ):
+        raise ServiceError("Client socket must be distinct from the admin socket")
     recorded = _read_launch(settings)
     if recorded is not None and _authority(recorded) != _authority(settings):
         raise ServiceError("The launch record belongs to a different backend or pool")
@@ -183,6 +195,11 @@ def start(settings: Settings) -> dict[str, Any]:
             while time.monotonic() < deadline and process.poll() is None:
                 try:
                     health = call(settings.socket, "health")
+                    if settings.client_socket is not None:
+                        client_health = call(settings.client_socket, "health")
+                        if client_health.get("instance") != instance:
+                            time.sleep(0.05)
+                            continue
                 except ServiceError:
                     time.sleep(0.05)
                     continue
@@ -280,6 +297,13 @@ def _prepare_endpoint(endpoint: Path) -> None:
             )
 
 
+def _apply_socket_permissions(endpoint: Path, group: str | None) -> None:
+    if group is not None:
+        gid = int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid
+        os.chown(endpoint, -1, gid)
+    endpoint.chmod(0o660 if group is not None else 0o600)
+
+
 def _serve(
     settings: Settings, instance: str, *, foreground: bool = False
 ) -> dict[str, Any]:
@@ -288,6 +312,11 @@ def _serve(
     from .state import Peer, SQLiteStore, Store, boot_id, proc_start
 
     endpoint = Path(settings.socket)
+    client_endpoint = (
+        Path(settings.client_socket) if settings.client_socket is not None else None
+    )
+    if client_endpoint is not None and client_endpoint.resolve() == endpoint.resolve():
+        raise ServiceError("Client socket must be distinct from the admin socket")
     stopping = threading.Event()
     dispatch_lock = threading.RLock()
     owner_uid = os.geteuid()
@@ -321,7 +350,12 @@ def _serve(
             if database.is_symlink():
                 raise ServiceError(f"Database path must be a regular file: {database}")
             store = SQLiteStore(database)
-        signals = PoolSignals(store, instance=instance, publish_lock=dispatch_lock)
+        signals = PoolSignals(
+            store,
+            instance=instance,
+            publish_lock=dispatch_lock,
+            memory_threshold=settings.memory_threshold,
+        )
         engine = Engine(store, settings.memory_threshold, signals=signals)
         engine.tick()
 
@@ -340,126 +374,169 @@ def _serve(
                     last_error = None
                 stopping.wait(0.25)
 
-        class Handler(socketserver.StreamRequestHandler):
-            """Read a bounded request with kernel-supplied caller credentials."""
+        def _make_handler(
+            socket_scope: SocketScope,
+        ) -> type[socketserver.StreamRequestHandler]:
+            class Handler(socketserver.StreamRequestHandler):
+                """Read a bounded request with kernel-supplied caller credentials."""
 
-            def handle(self) -> None:
-                self.connection.settimeout(6)
-                try:
-                    line = self.rfile.readline(_FRAME_LIMIT + 1)
-                    if not line:
-                        return
-                    if len(line) > _FRAME_LIMIT:
-                        raise ServiceError("Request exceeded the frame limit")
-                    pid, uid, _ = struct.unpack(
-                        "3i",
-                        self.connection.getsockopt(
-                            socket.SOL_SOCKET, socket.SO_PEERCRED, 12
-                        ),
-                    )
-                    envelope = json.loads(line)
-                    method, params = envelope["operation"], envelope["params"]
-                    if (
-                        envelope["version"] != _PROTOCOL
-                        or not isinstance(method, str)
-                        or not isinstance(params, dict)
-                    ):
-                        raise ServiceError("Invalid request or protocol version")
-                    lock = (
-                        nullcontext()
-                        if method in {"health", "pool_status"}
-                        else dispatch_lock
-                    )
-                    with lock:
-                        if method == "health":
-                            result: Any = {
-                                "running": True,
-                                "initialized": store.snapshot().pool is not None,
-                                "socket": settings.socket,
-                                "backend": settings.backend,
-                                "redis_host": settings.redis_host,
-                                "redis_port": settings.redis_port,
-                                "redis_db": settings.redis_db,
-                                "instance": instance,
-                            }
-                        elif method == "stop":
-                            if (
-                                uid not in {0, owner_uid}
-                                or params.get("instance") != instance
-                            ):
-                                raise ServiceError(
-                                    "Operator authorization and matching instance required"
+                def handle(self) -> None:
+                    self.connection.settimeout(6)
+                    try:
+                        line = self.rfile.readline(_FRAME_LIMIT + 1)
+                        if not line:
+                            return
+                        if len(line) > _FRAME_LIMIT:
+                            raise ServiceError("Request exceeded the frame limit")
+                        pid, uid, _ = struct.unpack(
+                            "3i",
+                            self.connection.getsockopt(
+                                socket.SOL_SOCKET, socket.SO_PEERCRED, 12
+                            ),
+                        )
+                        envelope = json.loads(line)
+                        method, params = envelope["operation"], envelope["params"]
+                        if (
+                            envelope["version"] != _PROTOCOL
+                            or not isinstance(method, str)
+                            or not isinstance(params, dict)
+                        ):
+                            raise ServiceError("Invalid request or protocol version")
+                        lock = (
+                            nullcontext()
+                            if method in {"health", "pool_status"}
+                            else dispatch_lock
+                        )
+                        with lock:
+                            if method == "health":
+                                result: Any = {
+                                    "running": True,
+                                    "initialized": store.snapshot().pool is not None,
+                                    "socket": settings.socket,
+                                    "client_socket": settings.client_socket,
+                                    "socket_scope": socket_scope,
+                                    "backend": settings.backend,
+                                    "redis_host": settings.redis_host,
+                                    "redis_port": settings.redis_port,
+                                    "redis_db": settings.redis_db,
+                                    "instance": instance,
+                                }
+                            elif method == "stop":
+                                if (
+                                    socket_scope != "admin"
+                                    or uid not in {0, owner_uid}
+                                    or params.get("instance") != instance
+                                ):
+                                    raise ServiceError(
+                                        "Operator authorization and matching instance required"
+                                    )
+                                engine.shutdown()
+                                stopping.set()
+                                result = {"stopping": True}
+                            elif stopping.is_set():
+                                raise ServiceError("Service is stopping")
+                            else:
+                                operator_operation = method in {
+                                    "admin",
+                                    "pool_create",
+                                    "pool_start",
+                                    "pool_set",
+                                    "pool_stop",
+                                    "pool_delete",
+                                    "pool_pin",
+                                    "pool_unpin",
+                                    "fence",
+                                    "unfence",
+                                }
+                                if (
+                                    socket_scope == "admin"
+                                    and operator_operation
+                                    and uid not in {0, owner_uid}
+                                ):
+                                    raise ServiceError(
+                                        f"Operator authorization required for {method}"
+                                    )
+                                process_start = proc_start(pid)
+                                if process_start is None:
+                                    raise ServiceError(
+                                        "Cannot establish caller process identity"
+                                    )
+                                try:
+                                    user = pwd.getpwuid(uid).pw_name
+                                except KeyError:
+                                    user = str(uid)
+                                if method == "acquire":
+                                    method = "claim"
+                                result = engine.dispatch(
+                                    method,
+                                    params,
+                                    Peer(uid, pid, process_start, boot, user),
+                                    socket_scope=socket_scope,
                                 )
-                            engine.shutdown()
-                            stopping.set()
-                            result = {"stopping": True}
-                        elif stopping.is_set():
-                            raise ServiceError("Service is stopping")
-                        else:
-                            operator_operation = method in {
-                                "admin",
-                                "pool_create",
-                                "pool_start",
-                                "pool_set",
-                                "pool_stop",
-                                "pool_delete",
-                            }
-                            if operator_operation and uid not in {0, owner_uid}:
-                                raise ServiceError(
-                                    f"Operator authorization required for {method}"
-                                )
-                            process_start = proc_start(pid)
-                            if process_start is None:
-                                raise ServiceError(
-                                    "Cannot establish caller process identity"
-                                )
-                            try:
-                                user = pwd.getpwuid(uid).pw_name
-                            except KeyError:
-                                user = str(uid)
-                            if method == "acquire":
-                                method = "claim"
-                            result = engine.dispatch(
-                                method,
-                                params,
-                                Peer(uid, pid, process_start, boot, user),
-                            )
-                    reply = {"version": _PROTOCOL, "ok": True, "result": result}
-                except (
-                    RuntimeError,
-                    ValueError,
-                    TypeError,
-                    KeyError,
-                    OSError,
-                    sqlite3.Error,
-                ) as exc:
-                    reply = {"version": _PROTOCOL, "ok": False, "error": str(exc)}
-                try:
-                    self.wfile.write(
-                        json.dumps(reply, allow_nan=False).encode() + b"\n"
-                    )
-                except OSError:
-                    pass
+                        reply = {"version": _PROTOCOL, "ok": True, "result": result}
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        OSError,
+                        sqlite3.Error,
+                    ) as exc:
+                        reply = {"version": _PROTOCOL, "ok": False, "error": str(exc)}
+                    try:
+                        self.wfile.write(
+                            json.dumps(reply, allow_nan=False).encode() + b"\n"
+                        )
+                    except OSError:
+                        pass
+
+            return Handler
 
         _prepare_endpoint(endpoint)
-        with socketserver.ThreadingUnixStreamServer(
-            str(endpoint), Handler, bind_and_activate=False
-        ) as server:
-            server.server_bind()
-            info = endpoint.lstat()
-            maintenance: threading.Thread | None = None
+        if client_endpoint is not None:
+            _prepare_endpoint(client_endpoint)
+
+        bound_sockets: list[tuple[Path, int]] = []
+        maintenance: threading.Thread | None = None
+        with ExitStack() as stack:
             try:
-                if settings.group is not None:
-                    gid = (
-                        int(settings.group)
-                        if settings.group.isdecimal()
-                        else grp.getgrnam(settings.group).gr_gid
+                admin_server = stack.enter_context(
+                    socketserver.ThreadingUnixStreamServer(
+                        str(endpoint), _make_handler("admin"), bind_and_activate=False
                     )
-                    os.chown(endpoint, -1, gid)
-                endpoint.chmod(0o660 if settings.group is not None else 0o600)
+                )
+                admin_server.server_bind()
+                bound_sockets.append((endpoint, endpoint.lstat().st_ino))
+                # In dual-socket mode the admin socket remains operator-only (0600)
+                # while --group / --client-group grants group access to the client socket.
+                admin_group = None if client_endpoint is not None else settings.group
+                _apply_socket_permissions(endpoint, admin_group)
+
+                servers: list[socketserver.ThreadingUnixStreamServer] = [admin_server]
+                if client_endpoint is not None:
+                    client_server = stack.enter_context(
+                        socketserver.ThreadingUnixStreamServer(
+                            str(client_endpoint),
+                            _make_handler("client"),
+                            bind_and_activate=False,
+                        )
+                    )
+                    client_server.server_bind()
+                    bound_sockets.append(
+                        (client_endpoint, client_endpoint.lstat().st_ino)
+                    )
+                    effective_client_group = (
+                        settings.client_group
+                        if settings.client_group is not None
+                        else settings.group
+                    )
+                    _apply_socket_permissions(client_endpoint, effective_client_group)
+                    servers.append(client_server)
+
                 _save_launch(settings)
-                server.server_activate()
-                server.timeout = 0.25
+                for server in servers:
+                    server.server_activate()
+                    server.timeout = 0.0
 
                 def request_shutdown(_number: int, _frame: object) -> None:
                     stopping.set()
@@ -471,23 +548,37 @@ def _serve(
                 )
                 maintenance.start()
                 if foreground:
+                    endpoints_desc = settings.socket
+                    if settings.client_socket is not None:
+                        endpoints_desc += f" (client: {settings.client_socket})"
                     print(
-                        f"canhazgpu-py service listening on {settings.socket}",
+                        f"canhazgpu-py service listening on {endpoints_desc}",
                         flush=True,
                     )
                 last_tick_error = None
-                while not stopping.is_set():
-                    server.handle_request()
-                    if not stopping.is_set():
-                        with dispatch_lock:
-                            try:
-                                engine.tick()
-                            except (RuntimeError, OSError, sqlite3.Error) as exc:
-                                if str(exc) != last_tick_error:
-                                    last_tick_error = str(exc)
-                                    print(last_tick_error, file=sys.stderr, flush=True)
-                            else:
-                                last_tick_error = None
+                with selectors.DefaultSelector() as selector:
+                    for server in servers:
+                        selector.register(server, selectors.EVENT_READ)
+                    while not stopping.is_set():
+                        for key, _ in selector.select(timeout=0.25):
+                            ready_server = cast(
+                                socketserver.ThreadingUnixStreamServer, key.fileobj
+                            )
+                            ready_server.handle_request()
+                        if not stopping.is_set():
+                            with dispatch_lock:
+                                try:
+                                    engine.tick()
+                                except (RuntimeError, OSError, sqlite3.Error) as exc:
+                                    if str(exc) != last_tick_error:
+                                        last_tick_error = str(exc)
+                                        print(
+                                            last_tick_error,
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                else:
+                                    last_tick_error = None
                 with dispatch_lock:
                     engine.shutdown()
             finally:
@@ -497,11 +588,14 @@ def _serve(
                         maintenance.join()
                     signals.close()
                 finally:
-                    try:
-                        if endpoint.lstat().st_ino == info.st_ino:
-                            endpoint.unlink()
-                    except FileNotFoundError:
-                        pass
+                    # Unlink the client socket before the admin socket so stop()
+                    # observing the admin socket disappear knows both are gone.
+                    for path, expected_ino in reversed(bound_sockets):
+                        try:
+                            if path.lstat().st_ino == expected_ino:
+                                path.unlink()
+                        except FileNotFoundError:
+                            pass
     return {"running": False, "socket": settings.socket}
 
 

@@ -10,7 +10,7 @@ import pytest
 
 from canhazgpu import pools
 from canhazgpu.pools import PoolSignals
-from canhazgpu.providers import GPUObservation, observe
+from canhazgpu.providers import GPUObservation, GPUProcess, observe
 from canhazgpu.reservations import Engine, ReservationError
 from canhazgpu.state import Peer, SQLiteStore
 from canhazgpu.vram import SignalError, SignalManager
@@ -220,3 +220,614 @@ def test_stale_smaller_pool_does_not_remove_readmitted_signal(tmp_path: Path) ->
             resume.set()
         apply.result(timeout=2)
     assert manager.actual("fake", "fake:1") == MIB
+
+
+def test_standby_selection_prefers_role_pin_and_excludes_serving_card(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=8,
+        provider="fake",
+        eligible_gpus="all",
+        excluded_gpus=[7],
+        max_gpus=5,
+        standby_gpus=2,
+        signal_bytes=512 * MIB,
+        pins={"5": {"role": "judge"}},
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+
+    status = operation(engine, "pool_status")
+    assert status["phase"] == "active"
+    assert status["excluded_uuids"] == ["fake:7"]
+    assert status["max_gpus"] == 5
+    assert status["standby_gpus"] == 2
+    assert manager.actual("fake", "fake:7") == 0
+    # Role-pinned GPU 5 is prioritized into standby alongside GPU 0.
+    assert manager.owned() == {
+        ("fake", "fake:5"): 512 * MIB,
+        ("fake", "fake:0"): 512 * MIB,
+    }
+    by_uuid = {row["uuid"]: row for row in status["devices"]}
+    assert "fake:7" not in by_uuid
+    assert by_uuid["fake:5"]["device_state"] == "STANDBY"
+    assert by_uuid["fake:0"]["device_state"] == "STANDBY"
+    assert by_uuid["fake:1"]["device_state"] == "IDLE"
+    assert by_uuid["fake:1"]["ready"] is True
+
+
+def test_chaotic_zero_standby_mode_holds_no_signals(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=4,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=0,
+        signal_bytes=0,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.owned() == {}
+    assert operation(engine, "pool_status")["phase"] == "active"
+
+    grant = operation(engine, "claim", request_id="opportunistic", count=1)
+    assert grant["state"] == "granted"
+    assert len(grant["ids"]) == 1
+    assert manager.owned() == {}
+    operation(engine, "release", ids=grant["ids"])
+    signals.reconcile()
+    assert manager.owned() == {}
+
+
+def test_clean_vram_handoff_pauses_verifies_and_restores_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pools, "CLEAN_VRAM_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(pools, "CLEAN_VRAM_POLL_SECONDS", 0.01)
+    store = SQLiteStore(tmp_path / "state")
+    residual_mib = {3: 0}
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        devices = observe(provider, count)
+        devices[3] = replace(devices[3], memory=residual_mib[3])
+        return devices
+
+    manager = SignalManager()
+    signals = PoolSignals(store, probe, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=4,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+        pins={"3": {"role": "judge"}},
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.actual("fake", "fake:3") == 512 * MIB
+
+    # Strict judge claim with clean_vram=True must release signal and verify <= 4 MiB.
+    grant = operation(
+        engine,
+        "claim",
+        request_id="judge-clean",
+        ids=[3],
+        role="judge",
+        clean_vram=True,
+        idle_profile="strict",
+    )
+    assert grant["state"] == "granted"
+    assert grant["ids"] == [3]
+    assert grant["uuids"] == ["fake:3"]
+    assert manager.actual("fake", "fake:3") == 0
+
+    # Reconcile during the clean_vram lease must NOT re-allocate on GPU 3.
+    signals.reconcile()
+    assert manager.actual("fake", "fake:3") == 0
+
+    # Clean release restores GPU 3 standby signal on reconcile.
+    operation(engine, "release", ids=[3])
+    signals.reconcile()
+    assert manager.actual("fake", "fake:3") == 512 * MIB
+    assert store.snapshot().device_states["fake:3"].status == "STANDBY"
+
+    # When residual VRAM stays above 4 MiB after releasing signal, clean_vram rejects grant.
+    residual_mib[3] = 50
+    denied = operation(
+        engine,
+        "claim",
+        request_id="judge-dirty",
+        ids=[3],
+        role="judge",
+        clean_vram=True,
+        idle_profile="normal",
+        nonblock=True,
+    )
+    assert denied["state"] == "busy"
+
+
+def test_external_takeover_yields_signal_and_migrates_standby_then_recovers(
+    tmp_path: Path,
+) -> None:
+    now = [1_780_000_000.0]
+    external_gpu1 = [False]
+    spike_gpu1 = [False]
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        devices = observe(provider, count)
+        if external_gpu1[0]:
+            devices[1] = replace(
+                devices[1],
+                memory=120,
+                utilization=85,
+                processes=(GPUProcess(9999, "python", "outsider", 120),),
+            )
+        elif spike_gpu1[0]:
+            devices[1] = replace(devices[1], utilization=40)
+        return devices
+
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(
+        store,
+        probe,
+        manager=manager,
+        clock=lambda: now[0],
+        cooldown_s=30.0,
+    )
+    engine = Engine(
+        store,
+        clock=lambda: now[0],
+        probe=probe,
+        signals=signals,
+        alive=lambda _: True,
+    )
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=3,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=2,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.owned() == {
+        ("fake", "fake:0"): 512 * MIB,
+        ("fake", "fake:1"): 512 * MIB,
+    }
+    assert store.snapshot().device_states["fake:2"].status == "IDLE"
+
+    # External user occupies GPU 1 despite its standby signal.
+    external_gpu1[0] = True
+    signals.reconcile()
+    assert manager.actual("fake", "fake:1") == 0
+    assert store.snapshot().device_states["fake:1"].status == "EXTERNAL_BUSY"
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+    assert manager.actual("fake", "fake:2") == 512 * MIB
+    assert store.snapshot().device_states["fake:2"].status == "STANDBY"
+
+    # External user leaves GPU 1, but cooldown hasn't expired yet.
+    external_gpu1[0] = False
+    now[0] += 10.0
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].status == "EXTERNAL_BUSY"
+
+    # Cooldown expires: scan 1 counts 1 clean scan, transient spike resets it.
+    now[0] += 25.0
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].status == "EXTERNAL_BUSY"
+    assert store.snapshot().device_states["fake:1"].clean_scans == 1
+    spike_gpu1[0] = True
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].status == "EXTERNAL_BUSY"
+    assert store.snapshot().device_states["fake:1"].clean_scans == 0
+
+    # Two consecutive clean scans restore GPU 1 to IDLE.
+    spike_gpu1[0] = False
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].clean_scans == 1
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].status == "IDLE"
+
+
+def test_contention_cooldown_survives_reconciliation_before_run_completion(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(
+        engine,
+        "pool_create",
+        gpus=2,
+        provider="fake",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    lease = operation(engine, "claim", request_id="run", ids=[0], kind="run")
+    assert lease["state"] == "granted"
+
+    operation(engine, "report_contention", uuids=["fake:0"], cooldown_s=30.0)
+    quarantined = store.snapshot().device_states["fake:0"]
+    assert quarantined.status == "EXTERNAL_BUSY"
+    signals.reconcile()
+    operation(engine, "complete", grant=lease["grant"], quality="degraded")
+
+    assert store.snapshot().device_states["fake:0"] == quarantined
+    assert (
+        operation(engine, "claim", request_id="next", ids=[0], nonblock=True)["state"]
+        == "busy"
+    )
+
+
+def test_stale_standby_scan_does_not_restore_a_quarantined_signal(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    report_during_probe = False
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        nonlocal report_during_probe
+        if report_during_probe:
+            report_during_probe = False
+            operation(engine, "report_contention", uuids=["fake:0"], cooldown_s=30.0)
+        return observe(provider, count)
+
+    signals = PoolSignals(store, probe)
+    engine = Engine(store, probe=probe, signals=signals, alive=lambda _: True)
+    operation(
+        engine,
+        "pool_create",
+        gpus=2,
+        provider="fake",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert signals.actual_bytes("fake", "fake:0") == 512 * MIB
+
+    report_during_probe = True
+    signals.reconcile()
+
+    assert store.snapshot().device_states["fake:0"].status == "EXTERNAL_BUSY"
+    assert signals.actual_bytes("fake", "fake:0") == 0
+
+
+def test_stale_recovery_scan_does_not_clear_an_extended_cooldown(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    extend_during_probe = False
+    now = 1000.0
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        nonlocal extend_during_probe
+        if extend_during_probe:
+            extend_during_probe = False
+            operation(engine, "report_contention", uuids=["fake:0"], cooldown_s=30.0)
+        return observe(provider, count)
+
+    signals = PoolSignals(store, probe, clock=lambda: now)
+    engine = Engine(store, clock=lambda: now, probe=probe, signals=signals)
+    operation(engine, "pool_create", gpus=1, provider="fake")
+    operation(engine, "pool_start")
+    operation(engine, "report_contention", uuids=["fake:0"], cooldown_s=10.0)
+    now += 11.0
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:0"].clean_scans == 1
+
+    extend_during_probe = True
+    signals.reconcile()
+
+    quarantined = store.snapshot().device_states["fake:0"]
+    assert quarantined.status == "EXTERNAL_BUSY"
+    assert quarantined.external_busy_until == now + 30.0
+    assert quarantined.clean_scans == 0
+
+
+def test_fence_drops_standby_signal_and_prevents_resignaling_until_unfence(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=2,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+    assert manager.actual("fake", "fake:1") == 0
+
+    # Fencing GPU 0 immediately releases its signal; reconciler migrates standby to GPU 1.
+    operation(engine, "fence", gpu="fake:0", reason="driver fault")
+    assert manager.actual("fake", "fake:0") == 0
+    signals.reconcile()
+    assert manager.actual("fake", "fake:0") == 0
+    assert manager.actual("fake", "fake:1") == 512 * MIB
+    assert store.snapshot().device_states["fake:0"].status == "FENCED"
+
+    # Unfencing restores GPU 0 to IDLE and allows claiming again.
+    operation(engine, "unfence", gpu="fake:0")
+    assert store.snapshot().device_states["fake:0"].status == "IDLE"
+    grant = operation(engine, "claim", request_id="after-unfence", ids=[0], nonblock=True)
+    assert grant["state"] == "granted"
+    assert grant["ids"] == [0]
+
+
+def test_queued_clean_vram_waiter_receives_verified_clean_grant_on_tick(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=1,
+        provider="fake",
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+
+    # Agent holds GPU 0 without clean_vram (signal stays held during lease).
+    agent = engine.dispatch(
+        "claim",
+        {"request_id": "agent-hold", "ids": [0], "role": "agent"},
+        OTHER,
+    )
+    assert agent["state"] == "granted"
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+
+    # Judge queues for GPU 0 with clean_vram=True and strict idle profile.
+    waiting = operation(
+        engine,
+        "claim",
+        request_id="judge-wait",
+        ids=[0],
+        role="judge",
+        clean_vram=True,
+        idle_profile="strict",
+    )
+    assert waiting["state"] == "waiting"
+
+    # Agent releases GPU 0; tick() pauses signal, verifies <= 4 MiB, and grants to judge!
+    engine.dispatch("release", {"ids": [0]}, OTHER)
+    engine.tick()
+    assert manager.actual("fake", "fake:0") == 0
+    granted = operation(
+        engine,
+        "claim",
+        request_id="judge-wait",
+        ids=[0],
+        role="judge",
+        clean_vram=True,
+        idle_profile="strict",
+    )
+    assert granted["state"] == "granted"
+    assert granted["ids"] == [0]
+    assert store.snapshot().leases[0].clean_vram is True
+
+    # After judge releases, reconcile restores the standby signal.
+    operation(engine, "release", ids=[0])
+    signals.reconcile()
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+
+
+def test_clean_vram_handoff_racing_with_in_flight_reconcile(
+    tmp_path: Path,
+) -> None:
+    entered, resume = Event(), Event()
+
+    class BlockingResizeManager(SignalManager):
+        def _set_size(self, allocation: Any, size: int) -> None:
+            if size == 512 * MIB and not entered.is_set():
+                entered.set()
+                if not resume.wait(5):
+                    raise TimeoutError("test resize was not released")
+            super()._set_size(allocation, size)
+
+    store = SQLiteStore(tmp_path / "state")
+    manager = BlockingResizeManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=1,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        reconciling = executor.submit(signals.reconcile)
+        try:
+            assert entered.wait(2)
+            # Reconcile holds allocation.lock with actual == 0 and _working == 1.
+            # Start clean_vram_handoff concurrently; it must increment _working to 2,
+            # wait for allocation.lock, and immediately zero the new signal cleanly.
+            def run_handoff() -> bool:
+                with signals.clean_vram_handoff(
+                    store.snapshot().pool,  # type: ignore[arg-type]
+                    ["fake:0"],
+                    idle_profile="strict",
+                ) as (verified, _, _):
+                    return verified
+
+            handoff = executor.submit(run_handoff)
+            while signals._working.get(("fake", "fake:0"), 0) < 2:
+                pass
+            resume.set()
+            assert handoff.result(timeout=2) is True
+        finally:
+            resume.set()
+        reconciling.result(timeout=2)
+
+    assert manager.actual("fake", "fake:0") == 0
+    assert not signals._working
+
+
+def test_target_zero_reconcile_preserves_standby_to_idle_during_external_busy_recovery(
+    tmp_path: Path,
+) -> None:
+    now = [1_780_000_000.0]
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager, clock=lambda: now[0], cooldown_s=10.0)
+    engine = Engine(store, clock=lambda: now[0], signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=2,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:0"].status == "STANDBY"
+
+    # Put GPU 1 into EXTERNAL_BUSY and expire its cooldown.
+    operation(engine, "report_contention", uuids=["fake:1"], cooldown_s=10.0)
+    now[0] += 15.0
+
+    # Set signal_bytes=0 so target == 0 while has_external_busy is True.
+    operation(engine, "pool_set", signal_bytes=0)
+    signals.reconcile()
+    snap = store.snapshot()
+    assert manager.owned() == {}
+    assert snap.device_states["fake:0"].status == "IDLE"
+    assert snap.device_states["fake:1"].status == "EXTERNAL_BUSY"
+    assert snap.device_states["fake:1"].clean_scans == 1
+
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].status == "IDLE"
+
+
+def test_unsignaled_externally_busy_gpus_do_not_stall_pool_status_in_starting(
+    tmp_path: Path,
+) -> None:
+    busy_gpus = {1, 2}
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        devices = observe(provider, count)
+        for idx in busy_gpus:
+            devices[idx] = replace(
+                devices[idx],
+                memory=200,
+                utilization=70,
+                processes=(GPUProcess(5000 + idx, "python", "outsider", 200),),
+            )
+        return devices
+
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, probe, manager=manager)
+    engine = Engine(store, probe=probe, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=3,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=2,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+
+    status = operation(engine, "pool_status")
+    assert status["phase"] == "active"
+    assert manager.owned() == {("fake", "fake:0"): 512 * MIB}
+    by_uuid = {row["uuid"]: row for row in status["devices"]}
+    assert by_uuid["fake:0"]["device_state"] == "STANDBY"
+    assert by_uuid["fake:1"]["device_state"] == "EXTERNAL_BUSY"
+    assert by_uuid["fake:2"]["device_state"] == "EXTERNAL_BUSY"
+
+    # Once GPU 1 becomes clean, two stability scans clear it to IDLE and promote it to STANDBY.
+    busy_gpus.remove(1)
+    signals.reconcile()
+    assert store.snapshot().device_states["fake:1"].clean_scans == 1
+    signals.reconcile()
+    assert manager.actual("fake", "fake:1") == 512 * MIB
+    assert store.snapshot().device_states["fake:1"].status == "STANDBY"
+
+
+def test_pool_pin_preserves_immediate_readiness_on_standby_gpu(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    manager = SignalManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+
+    operation(
+        engine,
+        "pool_create",
+        gpus=2,
+        provider="fake",
+        eligible_gpus="all",
+        standby_gpus=1,
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    signals.reconcile()
+    assert manager.actual("fake", "fake:0") == 512 * MIB
+
+    # Pinning GPU 0 bumps pool.revision, but GPU 0 already satisfies signal_bytes
+    # and must remain immediately claimable without waiting for another reconcile.
+    operation(engine, "pool_pin", gpu="fake:0", role="judge")
+    grant = operation(
+        engine,
+        "claim",
+        request_id="judge-right-after-pin",
+        ids=[0],
+        role="judge",
+        clean_vram=True,
+        idle_profile="strict",
+        nonblock=True,
+    )
+    assert grant["state"] == "granted"
+    assert grant["ids"] == [0]
+    assert manager.actual("fake", "fake:0") == 0

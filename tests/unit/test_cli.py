@@ -1,5 +1,6 @@
 """Check the installed command surface and shared configuration registry."""
 
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,16 @@ from click.testing import CliRunner
 
 from canhazgpu import cli as command
 from canhazgpu.config import duration_seconds, resolve
+from canhazgpu.projections import (
+    DeviceStatus,
+    QueueSnapshot,
+    ReportSnapshot,
+    cli_device,
+    http_device,
+    http_queue,
+    requested_count,
+    usage_report,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -179,9 +190,16 @@ def test_inherited_flags_boolean_values_and_waited_stdout(
 def test_run_passes_opaque_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
     from canhazgpu import supervisor
 
+    captured: dict[str, Any] = {}
+
     def assert_exec(
-        settings: Any, grant: str, ids: list[int], argv: tuple[str, ...], timeout: float
-    ) -> None:
+        settings: Any,
+        grant: str,
+        ids: list[int],
+        argv: tuple[str, ...],
+        timeout: float | None,
+        **kwargs: Any,
+    ) -> int:
         assert grant == "grant"
         assert ids == [1, 2]
         assert argv == (
@@ -193,8 +211,15 @@ def test_run_passes_opaque_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
             "--",
         )
         assert timeout == 60
+        captured.update(kwargs)
+        return 0
 
-    acquired = {"state": "granted", "grant": "grant", "ids": [2, 1]}
+    acquired = {
+        "state": "granted",
+        "grant": "grant",
+        "ids": [2, 1],
+        "uuids": ["fake:1", "fake:2"],
+    }
     monkeypatch.setattr(command.service, "call", lambda *args, **kwargs: acquired)
     monkeypatch.setattr(supervisor, "run_workload", assert_exec)
     result = CliRunner().invoke(
@@ -216,6 +241,259 @@ def test_run_passes_opaque_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
         ],
     )
     assert result.exit_code == 0, result.exception
+    assert captured["uuids"] == ["fake:1", "fake:2"]
+    assert captured["on_contention"] == "ignore"
+    assert captured["max_retries"] == 1
+    assert captured["role"] == "agent"
+    assert captured["idle_profile"] == "normal"
+
+
+def test_arbiter_cli_flags_and_config_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from canhazgpu import supervisor
+
+    (tmp_path / ".canhazgpu-py.yaml").write_text(
+        "client-socket: ./agent.sock\n"
+        "client-group: agents\n"
+        "run:\n"
+        "  role: agent\n"
+        "  priority: 40\n"
+        "  clean-vram: true\n"
+        "  idle-profile: strict\n"
+        "  on-contention: wait_idle\n"
+        "  max-retries: 3\n"
+    )
+    resolved = resolve(
+        "run",
+        {"on_contention": "find_another_gpu"},
+        {"CANHAZGPU_PY_RUN_MAX_RETRIES": "2"},
+    )
+    assert resolved.settings.client_socket == str((tmp_path / "agent.sock").absolute())
+    assert resolved.settings.client_group == "agents"
+    assert resolved.params["role"] == "agent"
+    assert resolved.params["priority"] == 40
+    assert resolved.params["clean_vram"] is True
+    assert resolved.params["idle_profile"] == "strict"
+    assert resolved.params["on_contention"] == "find_another_gpu"
+    assert resolved.params["max_retries"] == 2
+
+    with pytest.raises(ValueError, match="invalid role"):
+        resolve("run", {"role": "superuser"}, {})
+    with pytest.raises(ValueError, match="invalid idle profile"):
+        resolve("run", {"idle_profile": "relaxed"}, {})
+    with pytest.raises(ValueError, match="invalid contention policy"):
+        resolve("run", {"on_contention": "kill_it"}, {})
+    with pytest.raises(ValueError, match="max_retries"):
+        resolve("run", {"max_retries": -1}, {})
+
+    seen_calls: list[tuple[str, dict[str, Any]]] = []
+    seen_supervisor: dict[str, Any] = {}
+
+    def fake_call(_socket: str, operation: str, **params: Any) -> dict[str, Any]:
+        seen_calls.append((operation, params))
+        return {
+            "state": "granted",
+            "grant": "g-judge",
+            "ids": [0],
+            "uuids": ["fake:0"],
+        }
+
+    def fake_run(
+        _settings: Any,
+        _grant: str,
+        _ids: list[int],
+        _argv: tuple[str, ...],
+        _timeout: float | None,
+        **kwargs: Any,
+    ) -> int:
+        seen_supervisor.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(command.service, "call", fake_call)
+    monkeypatch.setattr(supervisor, "run_workload", fake_run)
+    receipt = str(tmp_path / "receipt.json")
+    result = CliRunner().invoke(
+        command.cli,
+        [
+            "run",
+            "--socket",
+            "/tmp/admin.sock",
+            "--role",
+            "judge",
+            "--priority",
+            "120",
+            "--clean-vram",
+            "--idle-profile",
+            "strict",
+            "--on-contention",
+            "wait_and_retry",
+            "--max-retries",
+            "2",
+            "--wait",
+            "45s",
+            "--receipt-path",
+            receipt,
+            "--",
+            "echo",
+            "ok",
+        ],
+    )
+    assert result.exit_code == 0, result.exception
+    assert seen_calls[0][0] == "acquire"
+    assert seen_calls[0][1]["role"] == "judge"
+    assert seen_calls[0][1]["priority"] == 120
+    assert seen_calls[0][1]["clean_vram"] is True
+    assert seen_calls[0][1]["idle_profile"] == "strict"
+    assert seen_supervisor["on_contention"] == "wait_and_retry"
+    assert seen_supervisor["max_retries"] == 2
+    assert seen_supervisor["wait"] == 45
+    assert seen_supervisor["receipt_path"] == receipt
+
+
+def test_fence_and_unfence_cli_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_call(socket: str, operation: str, **params: Any) -> dict[str, Any]:
+        calls.append((socket, operation, params))
+        if operation == "fence":
+            return {
+                "gpu_uuid": "GPU-abc",
+                "gpu_id": 3,
+                "status": "FENCED",
+                "reason": params.get("reason", ""),
+                "fenced_at": "2026-12-09T15:00:00Z",
+                "fenced_by": "ops",
+            }
+        return {"gpu_uuid": "GPU-abc", "gpu_id": 3, "status": "IDLE"}
+
+    monkeypatch.setattr(command.service, "call", fake_call)
+    runner = CliRunner()
+
+    fenced = runner.invoke(
+        command.cli,
+        ["fence", "3", "--reason", "ecc error", "--socket", "/tmp/admin.sock"],
+    )
+    assert fenced.exit_code == 0, fenced.exception
+    assert "Fenced GPU 3 (GPU-abc): ecc error" in fenced.stdout
+
+    fenced_json = runner.invoke(
+        command.cli,
+        ["fence", "--gpu", "GPU-abc", "--json", "--socket", "/tmp/admin.sock"],
+    )
+    assert fenced_json.exit_code == 0, fenced_json.exception
+    assert json.loads(fenced_json.stdout)["status"] == "FENCED"
+
+    unfenced = runner.invoke(
+        command.cli, ["unfence", "GPU-abc", "--socket", "/tmp/admin.sock"]
+    )
+    assert unfenced.exit_code == 0, unfenced.exception
+    assert "Unfenced GPU 3 (GPU-abc)" in unfenced.stdout
+
+    missing = runner.invoke(command.cli, ["fence", "--socket", "/tmp/admin.sock"])
+    assert missing.exit_code != 0
+    assert "Specify a GPU" in missing.stderr
+
+    assert calls == [
+        ("/tmp/admin.sock", "fence", {"gpu": "3", "reason": "ecc error"}),
+        ("/tmp/admin.sock", "fence", {"gpu": "GPU-abc", "reason": ""}),
+        ("/tmp/admin.sock", "unfence", {"gpu": "GPU-abc"}),
+    ]
+
+
+def test_arbiter_projections_include_device_state_and_report_quality() -> None:
+    fenced_dev: DeviceStatus = {
+        "gpu_id": 2,
+        "uuid": "GPU-2",
+        "status": "FENCED",
+        "device_state": "FENCED",
+        "fence_reason": "watchdog",
+        "fenced_at": "2026-12-09T15:00:00Z",
+        "fenced_by": "ops",
+        "utilization": 0,
+        "memory_used_mib": 0,
+        "signal_mib": 0,
+        "pin": {"role": "judge", "owner": None},
+    }
+    cli_proj = cli_device(fenced_dev, 1_800_000_000.0)
+    assert cli_proj["status"] == "FENCED"
+    assert cli_proj["device_state"] == "FENCED"
+    assert cli_proj["details"] == "watchdog"
+    assert cli_proj["uuid"] == "GPU-2"
+    assert cli_proj["utilization"] == 0
+    assert cli_proj["pin"] == {"role": "judge", "owner": None}
+
+    http_proj = http_device(fenced_dev)
+    assert http_proj["device_state"] == "FENCED"
+    assert http_proj["fence_reason"] == "watchdog"
+    assert http_proj["utilization"] == 0
+
+    queue_snap: QueueSnapshot = {
+        "entries": [
+            {
+                "id": "q-judge",
+                "user": "eval",
+                "actual_user": "ops",
+                "role": "judge",
+                "priority": 100,
+                "clean_vram": True,
+                "idle_profile": "strict",
+                "requested_count": 0,
+                "requested_uuids": ["GPU-0", "GPU-2"],
+                "allocated_gpus": [],
+                "reservation_type": "run",
+                "enqueue_time": 1_800_000_000.0,
+                "last_heartbeat": 1_800_000_000.0,
+            }
+        ],
+        "total_waiting": 1,
+        "total_gpus_requested": 2,
+        "total_gpus_allocated": 0,
+    }
+    assert queue_snap["entries"] is not None
+    assert requested_count(queue_snap["entries"][0]) == 2
+    projected_queue = http_queue(queue_snap)
+    entry = projected_queue["entries"][0]  # type: ignore[index]
+    assert entry["role"] == "judge"
+    assert entry["priority"] == 100
+    assert entry["clean_vram"] is True
+    assert entry["idle_profile"] == "strict"
+    assert entry["requested_count"] == 2
+    assert entry["requested_uuids"] == ["GPU-0", "GPU-2"]
+
+    report_snap: ReportSnapshot = {
+        "devices": [],
+        "history": [
+            {
+                "user": "agent-1",
+                "gpu_id": 0,
+                "gpu_uuid": "fake:0",
+                "duration_seconds": 3600,
+                "reservation_type": "run",
+                "quality": "good",
+            },
+            {
+                "user": "agent-1",
+                "gpu_id": 0,
+                "gpu_uuid": "fake:0",
+                "duration_seconds": 1800,
+                "reservation_type": "run",
+                "quality": "degraded",
+                "contention_count": 2,
+                "peak_foreign_memory_mib": 512,
+            },
+        ],
+        "days": 7,
+        "now": 1_800_000_000.0,
+    }
+    report = usage_report(report_snap)
+    assert report["good_runs"] == 1
+    assert report["degraded_runs"] == 1
+    assert len(report["history"]) == 2
+    assert [row["quality"] for row in report["history"]] == ["good", "degraded"]
+    assert report["users"] is not None
+    assert report["users"][0]["good_run_count"] == 1
+    assert report["users"][0]["degraded_run_count"] == 1
 
 
 @pytest.mark.parametrize("python_first", [False, True])

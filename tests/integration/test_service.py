@@ -3,6 +3,7 @@
 import os
 import signal
 import socket
+import stat
 import struct
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -192,6 +193,151 @@ def test_active_pool_uses_current_observation_after_service_crash(
         assert active["requested_signal_bytes"] == 1024
         assert active["devices"][0]["actual_signal_bytes"] == 1024
         assert active["devices"][0]["ready"]
+    finally:
+        if status(settings)["running"]:
+            stop(settings)
+
+
+def test_dual_socket_trust_boundaries_and_permissions(tmp_path: Path) -> None:
+    admin_sock = tmp_path / "admin.sock"
+    client_sock = tmp_path / "client.sock"
+    same_sock_settings = replace(
+        settings_at(tmp_path),
+        socket=str(admin_sock),
+        client_socket=str(admin_sock),
+    )
+    with pytest.raises(ServiceError, match="distinct from the admin socket"):
+        start(same_sock_settings)
+
+    settings = replace(
+        settings_at(tmp_path),
+        socket=str(admin_sock),
+        client_socket=str(client_sock),
+        client_group=str(os.getegid()),
+    )
+    health = start(settings)
+    try:
+        assert health["socket_scope"] == "admin"
+        assert health["client_socket"] == str(client_sock)
+        assert stat.S_IMODE(admin_sock.stat().st_mode) == 0o600
+        assert stat.S_IMODE(client_sock.stat().st_mode) == 0o660
+
+        client_health = call(str(client_sock), "health")
+        assert client_health["running"] is True
+        assert client_health["socket_scope"] == "client"
+        assert client_health["instance"] == health["instance"]
+
+        # Admin initializes and starts a 3-GPU pool with a judge pin on GPU 2.
+        call(
+            str(admin_sock),
+            "pool_create",
+            gpus=3,
+            provider="fake",
+            signal_bytes=512 * 1024**2,
+            standby_gpus=2,
+        )
+        call(str(admin_sock), "pool_pin", gpu=2, role="judge")
+        call(str(admin_sock), "pool_start")
+        _wait_pool(settings, "active")
+
+        # Client socket can read status / pool_status / queue / report.
+        assert call(str(client_sock), "pool_status")["phase"] == "active"
+        assert len(call(str(client_sock), "status")) == 3
+
+        # Client socket cannot stop the service or mutate pool / pins / fences.
+        with pytest.raises(ServiceError, match="Operator authorization"):
+            call(str(client_sock), "stop", instance=health["instance"])
+        for method, params in (
+            ("admin", {"gpus": 1, "provider": "fake", "force": True}),
+            ("pool_set", {"signal_bytes": 0}),
+            ("pool_stop", {}),
+            ("pool_pin", {"gpu": 0, "role": "agent"}),
+            ("pool_unpin", {"gpu": 2}),
+            ("fence", {"gpu": 0, "reason": "spoofed"}),
+            ("unfence", {"gpu": 0}),
+        ):
+            with pytest.raises(ServiceError, match="Client socket is not authorized"):
+                call(str(client_sock), method, **params)
+
+        # Client socket cannot claim role=judge or priority > 50.
+        with pytest.raises(ServiceError, match="not authorized for role"):
+            call(
+                str(client_sock),
+                "claim",
+                request_id="spoof-judge",
+                count=1,
+                kind="manual",
+                duration=60,
+                role="judge",
+            )
+        with pytest.raises(ServiceError, match="priority"):
+            call(
+                str(client_sock),
+                "claim",
+                request_id="spoof-priority",
+                count=1,
+                kind="manual",
+                duration=60,
+                role="agent",
+                priority=80,
+            )
+
+        # Admin claims a judge lease on GPU 2 with clean_vram and strict idle.
+        judge_grant = call(
+            str(admin_sock),
+            "claim",
+            request_id="judge-1",
+            count=1,
+            kind="manual",
+            duration=60,
+            role="judge",
+            clean_vram=True,
+            idle_profile="strict",
+        )
+        assert judge_grant["state"] == "granted"
+        assert judge_grant["ids"] == [2]
+        assert judge_grant["uuids"] == ["fake:2"]
+
+        # Client socket cannot release the judge lease even from the same UID.
+        with pytest.raises(ServiceError, match="not authorized to release a judge"):
+            call(str(client_sock), "release", ids=[2])
+        with pytest.raises(ServiceError, match="not authorized to release a judge"):
+            call(str(client_sock), "release")
+
+        # Client socket can claim and release its own agent lease on floating GPUs.
+        agent_grant = call(
+            str(client_sock),
+            "claim",
+            request_id="agent-1",
+            count=1,
+            kind="manual",
+            duration=60,
+            role="agent",
+            label="agent-t01",
+        )
+        assert agent_grant["state"] == "granted"
+        assert agent_grant["ids"][0] in {0, 1}
+        assert call(str(client_sock), "release", ids=agent_grant["ids"]) == {
+            "ids": agent_grant["ids"]
+        }
+
+        # Admin can fence/unfence GPU 0 and release the judge lease.
+        fenced = call(str(admin_sock), "fence", gpu=0, reason="watchdog quarantine")
+        assert fenced["status"] == "FENCED"
+        assert fenced["gpu_uuid"] == "fake:0"
+        with pytest.raises(ServiceError, match="Client socket is not authorized"):
+            call(str(client_sock), "unfence", gpu=0)
+        unfenced = call(str(admin_sock), "unfence", gpu=0)
+        assert unfenced["status"] == "IDLE"
+        assert call(str(admin_sock), "release", ids=[2]) == {"ids": [2]}
+
+        # Restart replays client_socket from launch record and cleans up both sockets on stop.
+        restarted = restart(settings, {})
+        assert restarted["client_socket"] == str(client_sock)
+        assert call(str(client_sock), "health")["running"] is True
+        stop(settings)
+        assert not admin_sock.exists()
+        assert not client_sock.exists()
     finally:
         if status(settings)["running"]:
             stop(settings)

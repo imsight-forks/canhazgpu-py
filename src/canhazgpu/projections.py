@@ -23,6 +23,19 @@ class DeviceStatus(TypedDict):
 
     gpu_id: int
     status: str
+    uuid: NotRequired[str]
+    device_state: NotRequired[str]
+    utilization: NotRequired[int]
+    memory_used_mib: NotRequired[int]
+    signal_mib: NotRequired[int]
+    pin: NotRequired[dict[str, str | None] | None]
+    role: NotRequired[str]
+    priority: NotRequired[int]
+    clean_vram: NotRequired[bool]
+    external_busy_until: NotRequired[float | str | None]
+    fence_reason: NotRequired[str]
+    fenced_at: NotRequired[float | str | None]
+    fenced_by: NotRequired[str]
     user: NotRequired[str]
     reservation_type: NotRequired[str]
     duration: NotRequired[float]
@@ -45,8 +58,14 @@ class QueueEntry(TypedDict):
     id: str
     user: str
     actual_user: str
+    role: NotRequired[str]
+    priority: NotRequired[int]
+    clean_vram: NotRequired[bool]
+    idle_profile: NotRequired[str]
     requested_count: int
     requested_ids: NotRequired[list[int]]
+    requested_uuids: NotRequired[list[str]]
+    exclude_uuids: NotRequired[list[str]]
     allocated_gpus: list[int] | None
     reservation_type: str
     expiry_duration: NotRequired[int]
@@ -71,6 +90,17 @@ class UsageRecord(TypedDict):
     user: str
     duration_seconds: float
     reservation_type: str
+    gpu_id: NotRequired[int]
+    gpu_uuid: NotRequired[str]
+    role: NotRequired[str]
+    start_time: NotRequired[str]
+    end_time: NotRequired[str]
+    quality: NotRequired[str]
+    contention_count: NotRequired[int]
+    peak_foreign_memory_mib: NotRequired[int]
+    peak_foreign_utilization: NotRequired[int]
+    max_foreign_pids: NotRequired[int]
+    contention_events: NotRequired[list[dict[str, object]]]
 
 
 class ReportSnapshot(TypedDict):
@@ -90,6 +120,8 @@ class UserUsage(TypedDict):
     percentage: float
     run_count: int
     manual_count: int
+    good_run_count: NotRequired[int]
+    degraded_run_count: NotRequired[int]
 
 
 class Report(TypedDict):
@@ -102,6 +134,9 @@ class Report(TypedDict):
     start_date: str
     end_date: str
     days: int
+    good_runs: NotRequired[int]
+    degraded_runs: NotRequired[int]
+    history: NotRequired[list[UsageRecord]]
 
 
 _GO_ZERO_TIME = "0001-01-01T00:00:00Z"
@@ -152,6 +187,31 @@ def _device_optional_values(device: DeviceStatus) -> dict[str, object]:
     }
 
 
+def _arbiter_device_fields(device: DeviceStatus) -> dict[str, object]:
+    """Extract optional arbiter telemetry and state fields when present."""
+    extra: dict[str, object] = {}
+    for key in ("uuid", "device_state", "role", "fence_reason", "fenced_by"):
+        value = device.get(key)
+        if value:
+            extra[key] = value
+    if (pin := device.get("pin")) is not None:
+        extra["pin"] = pin
+    for key in (
+        "utilization",
+        "memory_used_mib",
+        "signal_mib",
+        "priority",
+        "clean_vram",
+    ):
+        if key in device and device[key] is not None:  # type: ignore[literal-required]
+            extra[key] = device[key]  # type: ignore[literal-required]
+    if (fenced_at := _as_date(device.get("fenced_at"))) is not None:
+        extra["fenced_at"] = fenced_at
+    if (busy_until := _as_date(device.get("external_busy_until"))) is not None:
+        extra["external_busy_until"] = busy_until
+    return extra
+
+
 def cli_device(device: DeviceStatus, now: float) -> dict[str, object]:
     """Return the single-host CLI status wire object at the supplied epoch time."""
     status, reservation_type = device["status"], device.get("reservation_type", "")
@@ -198,16 +258,20 @@ def cli_device(device: DeviceStatus, now: float) -> dict[str, object]:
             optional["details"] = "WITHOUT RESERVATION"
             optional["unreserved_users"] = device.get("unreserved_users")
             optional["process_info"] = device.get("process_info")
+        case "FENCED":
+            optional["details"] = device.get("fence_reason") or "FENCED"
         case "ERROR":
             optional["details"] = optional["error"] = device.get("error")
         case _:
             optional["details"] = "unknown status"
 
-    return {
+    result: dict[str, object] = {
         "gpu_id": device["gpu_id"],
         "status": status,
         **{key: value for key, value in optional.items() if value},
     }
+    result.update(_arbiter_device_fields(device))
+    return result
 
 
 def http_device(device: DeviceStatus) -> dict[str, object]:
@@ -226,11 +290,13 @@ def http_device(device: DeviceStatus) -> dict[str, object]:
         "model_info": _model(device),
         "provider": device.get("provider"),
     }
-    return {
+    result: dict[str, object] = {
         "gpu_id": device["gpu_id"],
         "status": device["status"],
         **{key: value for key, value in optional.items() if value},
     }
+    result.update(_arbiter_device_fields(device))
+    return result
 
 
 def aggregate_device(device: DeviceStatus) -> dict[str, object]:
@@ -254,12 +320,17 @@ def aggregate_device(device: DeviceStatus) -> dict[str, object]:
     result.update({key: value for key, value in optional.items() if value})
     if model := _model(device):
         result["model_info"] = model
+    result.update(_arbiter_device_fields(device))
     return result
 
 
 def requested_count(entry: QueueEntry) -> int:
-    """Count the requested devices, preferring an explicit list of GPU IDs."""
-    return len(entry.get("requested_ids", ())) or entry["requested_count"]
+    """Count the requested devices, preferring explicit UUIDs or GPU IDs."""
+    return (
+        len(entry.get("requested_uuids", ()))
+        or len(entry.get("requested_ids", ()))
+        or entry["requested_count"]
+    )
 
 
 def waited_seconds(entry: QueueEntry, now: float) -> float:
@@ -285,6 +356,18 @@ def http_queue(snapshot: QueueSnapshot) -> dict[str, object]:
         }
         if ids := raw.get("requested_ids"):
             entry["requested_ids"] = ids
+        if uuids := raw.get("requested_uuids"):
+            entry["requested_uuids"] = uuids
+        if excluded := raw.get("exclude_uuids"):
+            entry["exclude_uuids"] = excluded
+        if role := raw.get("role"):
+            entry["role"] = role
+        if "priority" in raw and raw["priority"] is not None:
+            entry["priority"] = raw["priority"]
+        if "clean_vram" in raw and raw["clean_vram"] is not None:
+            entry["clean_vram"] = raw["clean_vram"]
+        if idle_profile := raw.get("idle_profile"):
+            entry["idle_profile"] = idle_profile
         if note := raw.get("note"):
             entry["note"] = note
         entries.append(entry)
@@ -296,13 +379,21 @@ class _Usage:
     seconds: float = 0.0
     runs: int = 0
     manual: int = 0
+    good_runs: int = 0
+    degraded_runs: int = 0
 
 
 def usage_report(snapshot: ReportSnapshot, *, web: bool = False) -> Report:
     """Aggregate recorded and active GPU usage in the selected report format."""
     now = snapshot["now"]
     days = snapshot["days"]
-    records = list(snapshot["history"])
+    recorded_history: list[UsageRecord] = [
+        {**record, "quality": record.get("quality", "good")}
+        for record in snapshot["history"]
+    ]
+    records: list[tuple[UsageRecord, bool]] = [
+        (record, True) for record in recorded_history
+    ]
     for device in snapshot["devices"]:
         user = device.get("user")
         if not user or (not web and device["status"] != "IN_USE"):
@@ -316,19 +407,31 @@ def usage_report(snapshot: ReportSnapshot, *, web: bool = False) -> Report:
             if heartbeat is not None:
                 duration = now - heartbeat
         records.append(
-            {
-                "user": user,
-                "duration_seconds": duration,
-                "reservation_type": kind,
-            }
+            (
+                {
+                    "user": user,
+                    "duration_seconds": duration,
+                    "reservation_type": kind,
+                },
+                False,
+            )
         )
 
     grouped: dict[str, _Usage] = {}
-    for record in records:
+    total_good_runs = 0
+    total_degraded_runs = 0
+    for record, is_recorded in records:
         user_usage = grouped.setdefault(record["user"], _Usage())
         user_usage.seconds += record["duration_seconds"]
         if record["reservation_type"] == "run":
             user_usage.runs += 1
+            if is_recorded:
+                if record.get("quality") == "degraded":
+                    user_usage.degraded_runs += 1
+                    total_degraded_runs += 1
+                else:
+                    user_usage.good_runs += 1
+                    total_good_runs += 1
         else:
             user_usage.manual += 1
 
@@ -340,6 +443,8 @@ def usage_report(snapshot: ReportSnapshot, *, web: bool = False) -> Report:
             "percentage": (item.seconds / total) * 100 if total > 0 else 0.0,
             "run_count": item.runs,
             "manual_count": item.manual,
+            "good_run_count": item.good_runs,
+            "degraded_run_count": item.degraded_runs,
         }
         for name, item in sorted(
             grouped.items(), key=lambda pair: (-pair[1].seconds, pair[0])
@@ -355,4 +460,7 @@ def usage_report(snapshot: ReportSnapshot, *, web: bool = False) -> Report:
         "start_date": start.isoformat(),
         "end_date": end.isoformat(),
         "days": days,
+        "good_runs": total_good_runs,
+        "degraded_runs": total_degraded_runs,
+        "history": recorded_history,
     }

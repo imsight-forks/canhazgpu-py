@@ -11,6 +11,9 @@ from pathlib import Path
 from shutil import which
 from typing import Any
 
+STRICT_IDLE_MEMORY_MIB = 4
+DEFAULT_NORMAL_UTIL_THRESHOLD = 10
+
 
 class ProviderError(RuntimeError):
     """A provider could not supply suitable telemetry."""
@@ -23,11 +26,12 @@ class GPUProcess:
     pid: int
     name: str
     user: str
+    memory_mib: int = 0
 
 
 @dataclass(frozen=True)
 class GPUObservation:
-    """Device identity, usage, and processes from one observation."""
+    """Device identity, usage, utilization, and processes from one observation."""
 
     index: int
     identity: str
@@ -36,10 +40,111 @@ class GPUObservation:
     memory: int
     processes: tuple[GPUProcess, ...] = ()
     signal_mib: int = 0
+    utilization: int = 0
+
+    def is_strict_idle(self, own_signal_mib: int | None = None) -> bool:
+        """Check whether the GPU meets the strict idle profile.
+
+        Parameters
+        ----------
+        own_signal_mib : int | None, optional
+            Daemon-owned VRAM signal size in MiB to subtract from reported
+            memory. Defaults to ``self.signal_mib``.
+
+        Returns
+        -------
+        bool
+            True when there are 0 compute PIDs, 0% utilization, and net memory
+            is at most 4 MiB.
+        """
+        signal = self.signal_mib if own_signal_mib is None else own_signal_mib
+        return (
+            not self.processes
+            and self.utilization == 0
+            and (self.memory - signal) <= STRICT_IDLE_MEMORY_MIB
+        )
+
+    def is_normal_idle(
+        self,
+        own_signal_mib: int | None = None,
+        memory_threshold: int = 1024,
+        util_threshold: int = DEFAULT_NORMAL_UTIL_THRESHOLD,
+    ) -> bool:
+        """Check whether the GPU meets the normal idle profile.
+
+        Parameters
+        ----------
+        own_signal_mib : int | None, optional
+            Daemon-owned VRAM signal size in MiB to subtract from reported
+            memory. Defaults to ``self.signal_mib``.
+        memory_threshold : int, optional
+            Maximum allowed net memory usage in MiB.
+        util_threshold : int, optional
+            Maximum allowed GPU utilization percentage.
+
+        Returns
+        -------
+        bool
+            True when there are 0 compute PIDs, utilization is within
+            ``util_threshold``, and net memory is within ``memory_threshold``.
+        """
+        signal = self.signal_mib if own_signal_mib is None else own_signal_mib
+        return (
+            not self.processes
+            and self.utilization <= util_threshold
+            and (self.memory - signal) <= memory_threshold
+        )
+
+    def is_idle(
+        self,
+        profile: str = "normal",
+        *,
+        own_signal_mib: int | None = None,
+        memory_threshold: int = 1024,
+        util_threshold: int = DEFAULT_NORMAL_UTIL_THRESHOLD,
+    ) -> bool:
+        """Evaluate GPU idleness under the requested idle profile.
+
+        Parameters
+        ----------
+        profile : str, optional
+            Idle profile name, either ``"strict"`` or ``"normal"``.
+        own_signal_mib : int | None, optional
+            Daemon-owned VRAM signal size in MiB. Defaults to ``self.signal_mib``.
+        memory_threshold : int, optional
+            Net memory threshold in MiB used by the ``"normal"`` profile.
+        util_threshold : int, optional
+            GPU utilization threshold used by the ``"normal"`` profile.
+
+        Returns
+        -------
+        bool
+            True when the device satisfies the selected idle profile.
+        """
+        if profile == "strict":
+            return self.is_strict_idle(own_signal_mib)
+        if profile == "normal":
+            return self.is_normal_idle(
+                own_signal_mib,
+                memory_threshold=memory_threshold,
+                util_threshold=util_threshold,
+            )
+        raise ValueError(f"Unknown idle profile {profile!r}")
 
     def is_busy(self, threshold: int) -> bool:
-        """Check whether unreserved memory exceeds the configured threshold."""
-        return self.memory - self.signal_mib > threshold
+        """Check whether the GPU is occupied by processes, utilization, or memory.
+
+        Parameters
+        ----------
+        threshold : int
+            Maximum idle net memory threshold in MiB.
+
+        Returns
+        -------
+        bool
+            True when the device fails the normal idle check.
+        """
+        return not self.is_normal_idle(memory_threshold=threshold)
 
 
 def _run(*command: str) -> str:
@@ -93,31 +198,62 @@ def _csv(value: str) -> list[list[str]]:
     ]
 
 
+def _parse_mib(value: str) -> int:
+    token = value.strip().split()[0] if value.strip() else ""
+    try:
+        parsed = int(token)
+    except ValueError:
+        return 0
+    return max(0, parsed)
+
+
 def parse_nvidia(devices: str, processes: str) -> dict[int, GPUObservation]:
-    """Decode NVIDIA CSV output with GPU UUIDs joining the process records."""
+    """Decode NVIDIA CSV output with GPU UUIDs joining the process records.
+
+    Supports both 5-column device rows
+    (``index,gpu_uuid,name,utilization.gpu,memory.used``) and legacy 4-column
+    device rows (``index,gpu_uuid,name,memory.used``).
+    """
     observations: dict[int, GPUObservation] = {}
     identities: dict[str, int] = {}
     for row in _csv(devices):
-        if len(row) != 4:
+        if len(row) == 5:
+            index_str, identity, model, util_str, memory_str = row
+            try:
+                index, utilization, memory = (
+                    int(index_str),
+                    int(util_str),
+                    int(memory_str),
+                )
+            except ValueError:
+                continue
+        elif len(row) == 4:
+            index_str, identity, model, memory_str = row
+            utilization = 0
+            try:
+                index, memory = int(index_str), int(memory_str)
+            except ValueError:
+                continue
+        else:
             continue
-        index_str, identity, model, memory_str = row
-        try:
-            index, memory = int(index_str), int(memory_str)
-        except ValueError:
-            continue
-        if index < 0 or memory < 0 or not identity:
+        if index < 0 or memory < 0 or utilization < 0 or not identity:
             continue
         if index in observations or identity in identities:
             raise ProviderError("NVIDIA telemetry returned duplicate indices or UUIDs")
         observations[index] = GPUObservation(
-            index, identity, "NVIDIA", model.removeprefix("NVIDIA "), memory
+            index,
+            identity,
+            "NVIDIA",
+            model.removeprefix("NVIDIA "),
+            memory,
+            utilization=utilization,
         )
         identities[identity] = index
     by_gpu: dict[int, list[GPUProcess]] = {}
     for row in _csv(processes):
         if len(row) != 4:
             raise ProviderError("NVIDIA process telemetry row is incomplete")
-        pid_str, name, identity, _memory = row
+        pid_str, name, identity, memory_str = row
         try:
             pid = int(pid_str)
         except ValueError as exc:
@@ -126,7 +262,7 @@ def parse_nvidia(devices: str, processes: str) -> dict[int, GPUObservation]:
             raise ProviderError("NVIDIA process telemetry has an invalid PID")
         if identity in identities:
             by_gpu.setdefault(identities[identity], []).append(
-                GPUProcess(pid, name, _owner(pid))
+                GPUProcess(pid, name, _owner(pid), _parse_mib(memory_str))
             )
     return {
         index: replace(device, processes=tuple(by_gpu.get(index, ())))
@@ -184,6 +320,14 @@ def _amd_observations() -> dict[int, GPUObservation]:
         }
         if unit not in factors:
             continue
+        usage = row.get("usage", {})
+        gfx = usage.get("gfx_activity", {}) if isinstance(usage, dict) else {}
+        util_val = gfx.get("value", 0) if isinstance(gfx, dict) else 0
+        utilization = (
+            int(util_val)
+            if isinstance(util_val, (int, float)) and not isinstance(util_val, bool)
+            else 0
+        )
         detail = inventory[index]
         identity = str(detail.get("uuid") or detail.get("bdf") or index)
         model = str(detail.get("market_name") or detail.get("name") or "")
@@ -194,6 +338,7 @@ def _amd_observations() -> dict[int, GPUObservation]:
             model,
             int(value * factors[unit]),
             tuple(processes.get(index, ())),
+            utilization=max(0, utilization),
         )
     return result
 
@@ -209,7 +354,7 @@ def observe(provider: str, count: int) -> dict[int, GPUObservation]:
         return parse_nvidia(
             _run(
                 "nvidia-smi",
-                "--query-gpu=index,gpu_uuid,name,memory.used",
+                "--query-gpu=index,gpu_uuid,name,utilization.gpu,memory.used",
                 "--format=csv,noheader,nounits",
             ),
             _run(

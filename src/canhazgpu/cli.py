@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import time
 import uuid
 from collections.abc import Callable
@@ -30,7 +32,13 @@ if TYPE_CHECKING:
 
 type Fetch = Callable[..., Any]
 
-_POOL_OPTIONS = (*COMMANDS["pool.create"], *COMMANDS["pool.status"])
+_POOL_OPTIONS = tuple(
+    {
+        option.name: option
+        for key in ("pool.create", "pool.set", "pool.pin", "pool.unpin", "pool.status")
+        for option in COMMANDS[key]
+    }.values()
+)
 
 
 def _flag_value(option: click.Option, word: str, value: str) -> str:
@@ -118,7 +126,7 @@ def _options(*specs: Option) -> Callable[[Any], Any]:
                     help=spec.help,
                 )(function)
             else:
-                repeated = spec.kind in {"ids", "hosts"}
+                repeated = spec.kind in {"ids", "hosts", "devices", "eligible"}
                 function = click.option(
                     *flags,
                     spec.name,
@@ -150,10 +158,18 @@ def _resolve(ctx: click.Context, command: str) -> Resolved:
         contexts.append(parent)
     explicit: dict[str, Any] = {}
     for source in reversed(contexts):
+        option_names = {
+            param.name
+            for param in source.command.params
+            if isinstance(param, click.Option)
+        }
         for name, value in source.params.items():
-            if source.get_parameter_source(name) != ParameterSource.COMMANDLINE:
+            if (
+                name not in option_names
+                or source.get_parameter_source(name) != ParameterSource.COMMANDLINE
+            ):
                 continue
-            if name == "remote_hosts":
+            if name in {"remote_hosts", "gpu_ids", "excluded_gpus", "eligible_gpus"}:
                 value = (*explicit.get(name, ()), *value)
             explicit[name] = value
     if command.startswith("pool."):
@@ -325,6 +341,26 @@ def _echo_pool(snapshot: PoolStatus) -> None:
     click.echo(f"Revision: {snapshot['revision']}")
     click.echo(f"Members: {snapshot['gpus']} ({snapshot['provider']})")
     click.echo(f"Requested signal per GPU: {snapshot['requested_signal_bytes']} B")
+    if snapshot.get("eligible_all"):
+        click.echo("Eligible GPUs: all")
+    elif eligible_uuids := snapshot.get("eligible_uuids"):
+        click.echo(f"Eligible GPUs: {', '.join(eligible_uuids)}")
+    if excluded_uuids := snapshot.get("excluded_uuids"):
+        click.echo(f"Excluded GPUs: {', '.join(excluded_uuids)}")
+    if (max_gpus := snapshot.get("max_gpus")) is not None:
+        click.echo(f"Max GPUs: {max_gpus}")
+    if (standby_gpus := snapshot.get("standby_gpus")) is not None:
+        click.echo(f"Standby GPUs: {standby_gpus}")
+    if pins := snapshot.get("pins"):
+        rendered_pins = []
+        for uuid_key, spec in sorted(pins.items()):
+            parts = [
+                f"{field}={val}"
+                for field in ("role", "owner")
+                if (val := spec.get(field))
+            ]
+            rendered_pins.append(f"{uuid_key} ({', '.join(parts)})")
+        click.echo(f"Pins: {', '.join(rendered_pins)}")
     click.echo(f"Draining reservations: {snapshot['draining_reservations']}")
     for device in snapshot["devices"]:
         identity = f" ({device['uuid']})" if device["uuid"] else ""
@@ -336,26 +372,97 @@ def _echo_pool(snapshot: PoolStatus) -> None:
         if device["error"]:
             readiness = f"error: {device['error']}"
         observed = device["observed_at"] or "unobserved"
+        extras: list[str] = []
+        if device_state := device.get("device_state"):
+            extras.append(f"state={device_state}")
+        if pin := device.get("pin"):
+            pin_parts = [
+                f"{field}={val}"
+                for field in ("role", "owner")
+                if (val := pin.get(field))
+            ]
+            if pin_parts:
+                extras.append(f"pin=({', '.join(pin_parts)})")
+        if fence_reason := device.get("fence_reason"):
+            extras.append(f"fence={fence_reason}")
+        suffix = f" {' '.join(extras)}" if extras else ""
         click.echo(
-            f"GPU {device['gpu_id']}{identity}: {size}, {readiness} [{observed}]"
+            f"GPU {device['gpu_id']}{identity}: {size}, {readiness} [{observed}]{suffix}"
         )
     for error in snapshot["cleanup_errors"]:
         click.echo(f"Signal cleanup error: {error}")
 
 
-def _pool_command(ctx: click.Context, **_: Any) -> None:
+def _wire_pool_value(value: Any) -> Any:
+    if isinstance(value, tuple):
+        return list(value)
+    return value
+
+
+def _pool_command(
+    ctx: click.Context, gpu_arg: str | None = None, **_: Any
+) -> None:
     operation = ctx.info_name
     assert operation is not None
     resolved = _resolve(ctx, f"pool.{operation}")
-    params = resolved.params.copy()
-    json_output = params.pop("json_output", False)
-    if operation == "create" and params["gpus"] <= 0:
-        raise click.UsageError("GPU count must be greater than 0")
-    if operation == "set" and "signal_bytes" not in resolved.supplied:
-        raise click.UsageError(
-            "No pool setting provided. Specify --signal-vram or configure pool.set.signal-vram."
+    raw_params = resolved.params.copy()
+    json_output = raw_params.pop("json_output", False)
+
+    if operation == "create":
+        gpus = raw_params["gpus"]
+        has_eligible = "eligible_gpus" in resolved.supplied
+        if ("gpus" in resolved.supplied or not has_eligible) and gpus <= 0:
+            raise click.UsageError("GPU count must be greater than 0")
+        rpc_params: dict[str, Any] = {
+            "provider": raw_params["provider"],
+            "signal_bytes": raw_params["signal_bytes"],
+        }
+        if gpus > 0 or not has_eligible:
+            rpc_params["gpus"] = gpus
+        for field_name in (
+            "eligible_gpus",
+            "excluded_gpus",
+            "max_gpus",
+            "standby_gpus",
+        ):
+            if field_name in resolved.supplied:
+                rpc_params[field_name] = _wire_pool_value(raw_params[field_name])
+    elif operation == "set":
+        updatable = (
+            "signal_bytes",
+            "eligible_gpus",
+            "excluded_gpus",
+            "max_gpus",
+            "standby_gpus",
         )
-    snapshot: PoolStatus = _fetch(resolved)(f"pool_{operation}", **params)
+        rpc_params = {
+            field_name: _wire_pool_value(raw_params[field_name])
+            for field_name in updatable
+            if field_name in resolved.supplied
+        }
+        if not rpc_params:
+            raise click.UsageError(
+                "No pool setting provided. Specify --signal-vram, --eligible-gpus, "
+                "--excluded-gpus, --max-gpus, or --standby-gpus."
+            )
+    elif operation == "pin":
+        target = gpu_arg or raw_params["gpu"]
+        if not target:
+            raise click.UsageError("Specify a GPU UUID or index for pool pin")
+        role = raw_params["role"] or None
+        owner = raw_params["owner"] or None
+        if role is None and owner is None:
+            raise click.UsageError("Specify --role, --owner, or both for pool pin")
+        rpc_params = {"gpu": target, "role": role, "owner": owner}
+    elif operation == "unpin":
+        target = gpu_arg or raw_params["gpu"]
+        if not target:
+            raise click.UsageError("Specify a GPU UUID or index for pool unpin")
+        rpc_params = {"gpu": target}
+    else:
+        rpc_params = raw_params
+
+    snapshot: PoolStatus = _fetch(resolved)(f"pool_{operation}", **rpc_params)
     if json_output:
         _service_output(dict(snapshot))
         return
@@ -367,18 +474,58 @@ def _pool_command(ctx: click.Context, **_: Any) -> None:
 for _operation, _description in (
     ("create", "Save a stopped pool definition."),
     ("start", "Activate the configured pool."),
-    ("set", "Update the requested VRAM signal."),
+    ("set", "Update pool membership, standby, cap, or VRAM signal policy."),
+    ("pin", "Pin a GPU UUID or index to a role or owner label."),
+    ("unpin", "Remove a static pin from a GPU UUID or index."),
     ("status", "Show desired and observed pool state."),
     ("stop", "Drain reservations and release pool signals."),
     ("delete", "Delete the stopped pool definition."),
 ):
-    _pool.command(_operation, help=_description)(
-        _globals(
-            _options(*COMMANDS.get(f"pool.{_operation}", ()))(
-                click.pass_context(_pool_command)
-            )
-        )
-    )
+    _handler = click.pass_context(_pool_command)
+    _handler = _options(*COMMANDS.get(f"pool.{_operation}", ()))(_handler)
+    _handler = _globals(_handler)
+    if _operation in {"pin", "unpin"}:
+        _handler = click.argument("gpu_arg", required=False)(_handler)
+    _pool.command(_operation, help=_description)(_handler)
+
+
+@cli.command("fence")
+@click.argument("gpu_arg", required=False)
+@_globals
+@_options(*COMMANDS["fence"])
+@click.pass_context
+def _fence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
+    """Fence a GPU UUID or index to block allocations and standby signaling."""
+    resolved = _resolve(ctx, "fence")
+    target = gpu_arg or resolved.params["gpu"]
+    if not target:
+        raise click.UsageError("Specify a GPU UUID or index to fence")
+    result = _fetch(resolved)("fence", gpu=target, reason=resolved.params["reason"])
+    if resolved.params["json_output"]:
+        _service_output(dict(result))
+        return
+    id_part = f"{result['gpu_id']} " if result.get("gpu_id") is not None else ""
+    reason_part = f": {result['reason']}" if result.get("reason") else ""
+    click.echo(f"Fenced GPU {id_part}({result['gpu_uuid']}){reason_part}")
+
+
+@cli.command("unfence")
+@click.argument("gpu_arg", required=False)
+@_globals
+@_options(*COMMANDS["unfence"])
+@click.pass_context
+def _unfence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
+    """Clear a fenced GPU UUID or index so it can return to scheduling."""
+    resolved = _resolve(ctx, "unfence")
+    target = gpu_arg or resolved.params["gpu"]
+    if not target:
+        raise click.UsageError("Specify a GPU UUID or index to unfence")
+    result = _fetch(resolved)("unfence", gpu=target)
+    if resolved.params["json_output"]:
+        _service_output(dict(result))
+        return
+    id_part = f"{result['gpu_id']} " if result.get("gpu_id") is not None else ""
+    click.echo(f"Unfenced GPU {id_part}({result['gpu_uuid']})")
 
 
 @cli.command("admin")
@@ -408,18 +555,26 @@ def _acquire(
     kind: str,
     duration: float | None,
     socket_path: str | None = None,
-) -> tuple[str, list[int]]:
+    exclude_uuids: list[str] | None = None,
+    wait_override: float | None = None,
+    use_wait_override: bool = False,
+) -> tuple[str, list[int], list[str]]:
     options = resolved.params
     ids, count = options["gpu_ids"], options["gpus"]
     if count <= 0 or (ids and count not in (1, len(ids))):
         raise click.UsageError(
             "GPU count must be positive and match the requested GPU IDs when both are supplied"
         )
-    wait = duration_seconds(options["wait"])
+    if use_wait_override:
+        if wait_override is not None and wait_override <= 0:
+            raise service.ServiceError("Wait timeout exceeded")
+        wait = wait_override
+    else:
+        wait = duration_seconds(options["wait"])
     deadline = time.monotonic() + wait if wait is not None else float("inf")
     nonblock = options["nonblock"]
     request_id = uuid.uuid4().hex
-    request = {
+    request: dict[str, Any] = {
         "request_id": request_id,
         "kind": kind,
         "count": count,
@@ -431,7 +586,13 @@ def _acquire(
         "label": options["user"],
         "note": options["note"],
         "threshold": _threshold(resolved),
+        "role": options["role"],
+        "priority": options["priority"],
+        "clean_vram": options["clean_vram"],
+        "idle_profile": options["idle_profile"],
     }
+    if exclude_uuids:
+        request["exclude_uuids"] = list(exclude_uuids)
     fetch = _fetch(resolved, socket_path)
     position: int | None = None
     reconnect_until: float | None = None
@@ -453,7 +614,11 @@ def _acquire(
                 continue
             state = result["state"]
             if state == "granted":
-                return result["grant"], sorted(result["ids"])
+                return (
+                    result["grant"],
+                    sorted(result["ids"]),
+                    list(result.get("uuids", [])),
+                )
             if state != "waiting":
                 messages = {
                     "busy": "Not enough GPUs available",
@@ -496,7 +661,7 @@ def _reserve(ctx: click.Context, **_: Any) -> None:
     resolved = _resolve(ctx, "reserve")
     duration = duration_seconds(resolved.params["duration"], empty=8 * 3600)
     assert duration is not None
-    _grant, ids = _acquire(resolved, kind="manual", duration=duration)
+    _grant, ids, _uuids = _acquire(resolved, kind="manual", duration=duration)
     visible = ",".join(map(str, ids))
     if resolved.params["short"]:
         click.echo(visible, nl=False)
@@ -522,10 +687,52 @@ def _run(ctx: click.Context, **_: Any) -> None:
         raise click.UsageError("provide a command after the literal -- separator")
     resolved = _resolve(ctx, "run")
     timeout = duration_seconds(resolved.params["timeout"])
+    wait = duration_seconds(resolved.params["wait"])
     socket_path = _endpoint(resolved)
     server = replace(resolved.settings, socket=socket_path)
-    grant, ids = _acquire(resolved, kind="run", duration=None, socket_path=socket_path)
-    run_workload(server, grant, ids, workload, timeout)
+    grant, ids, uuids = _acquire(
+        resolved, kind="run", duration=None, socket_path=socket_path
+    )
+
+    def _retry_acquire(
+        exclude_uuids: list[str], remaining_wait: float | None
+    ) -> tuple[str, list[int], list[str]]:
+        return _acquire(
+            resolved,
+            kind="run",
+            duration=None,
+            socket_path=socket_path,
+            exclude_uuids=exclude_uuids,
+            wait_override=remaining_wait,
+            use_wait_override=True,
+        )
+
+    exit_code = run_workload(
+        server,
+        grant,
+        ids,
+        workload,
+        timeout,
+        uuids=uuids,
+        on_contention=resolved.params["on_contention"],
+        max_retries=resolved.params["max_retries"],
+        wait=wait,
+        receipt_path=resolved.params["receipt_path"],
+        idle_profile=resolved.params["idle_profile"],
+        role=resolved.params["role"],
+        label=resolved.params["user"],
+        threshold=_threshold(resolved),
+        acquire=_retry_acquire,
+    )
+    if exit_code is None or exit_code == 0:
+        return
+    if exit_code < 0:
+        signum = -exit_code
+        with suppress(ValueError, OSError):
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+        raise SystemExit(128 + signum)
+    raise SystemExit(exit_code)
 
 
 @cli.command("release")

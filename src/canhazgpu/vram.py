@@ -237,6 +237,61 @@ class SignalManager:
                 self._resize_nvidia(allocation, identity, requested_bytes)
             return allocation.size
 
+    def pause(self, provider: str, identity: str) -> int:
+        """Release any held signal on one physical GPU and return its prior size.
+
+        Parameters
+        ----------
+        provider : str
+            GPU provider name.
+        identity : str
+            Canonical physical GPU UUID.
+
+        Returns
+        -------
+        int
+            Bytes previously held on this device before pausing, or ``0`` if no
+            signal was active.
+
+        Raises
+        ------
+        SignalError
+            Releasing the underlying CUDA allocation failed.
+        """
+        key = (provider, identity)
+        with self._state_lock:
+            allocation = self._allocations.get(key)
+            if allocation is None:
+                return 0
+        with allocation.lock:
+            previous = allocation.size
+            if previous == 0:
+                return 0
+            if provider == "fake":
+                self._set_size(allocation, 0)
+            else:
+                self._resize_nvidia(allocation, identity, 0)
+            return previous
+
+    def restore(self, provider: str, identity: str, requested_bytes: int) -> int:
+        """Re-establish a paused VRAM signal on one physical GPU.
+
+        Parameters
+        ----------
+        provider : str
+            GPU provider name.
+        identity : str
+            Canonical physical GPU UUID.
+        requested_bytes : int
+            Target signal size in bytes.
+
+        Returns
+        -------
+        int
+            Bytes held after restoring the signal.
+        """
+        return self.resize(provider, identity, requested_bytes)
+
     def actual(self, provider: str, identity: str) -> int:
         """Return the tracked bytes for one device without waiting for CUDA."""
         with self._state_lock:

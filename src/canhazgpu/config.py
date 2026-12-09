@@ -14,10 +14,27 @@ from typing import Any, Literal
 
 import yaml
 
-from .state import MAX_SIGNAL_BYTES
+from .state import ALL_ROLES, IDLE_PROFILES, MAX_SIGNAL_BYTES
 
 type Value = str | int | bool | tuple[str, ...] | tuple[int, ...] | None
-type Kind = type[str | int | bool] | Literal["ids", "hosts", "size"]
+type Kind = (
+    type[str | int | bool]
+    | Literal[
+        "ids",
+        "hosts",
+        "size",
+        "devices",
+        "eligible",
+        "opt_int",
+        "opt_pos_int",
+        "opt_nonneg_int",
+    ]
+)
+
+CONTENTION_POLICIES: frozenset[str] = frozenset(
+    {"ignore", "wait_idle", "wait_and_retry", "find_another_gpu"}
+)
+_CLEAR_SENTINELS: frozenset[str] = frozenset({"", "none", "null", "unlimited", "clear"})
 
 _ENV_PREFIX = "CANHAZGPU_PY_"
 
@@ -103,10 +120,20 @@ class Option:
                 if isinstance(raw, bool) or not isinstance(raw, (str, int)):
                     raise TypeError
                 return int(raw)
+            if self.kind == "opt_int":
+                return _optional_int(raw)
+            if self.kind == "opt_pos_int":
+                return _optional_int(raw, minimum=1)
+            if self.kind == "opt_nonneg_int":
+                return _optional_int(raw, minimum=0)
             if self.kind == "ids":
                 return _ids(raw)
             if self.kind == "hosts":
                 return _hosts(raw)
+            if self.kind == "devices":
+                return _devices(raw)
+            if self.kind == "eligible":
+                return _eligible(raw)
             if not isinstance(raw, (str, int)) or isinstance(raw, bool):
                 raise TypeError
             return str(raw)
@@ -131,6 +158,8 @@ class Settings:
     foreground: bool
     launch_path: str
     log_path: str | None = None
+    client_socket: str | None = None
+    client_group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +170,78 @@ class Resolved:
     params: dict[str, Any]
     supplied: dict[str, Value]
     cli: dict[str, Value]
+
+
+def _optional_int(raw: object, *, minimum: int | None = None) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise TypeError
+    if isinstance(raw, str) and raw.strip().lower() in _CLEAR_SENTINELS:
+        return None
+    if not isinstance(raw, (str, int)):
+        raise TypeError
+    value = int(raw)
+    if minimum is not None and value < minimum:
+        raise ValueError
+    return value
+
+
+def _devices(raw: object) -> tuple[str, ...]:
+    if isinstance(raw, bool):
+        raise TypeError
+    if isinstance(raw, str):
+        items: tuple[object, ...] = (raw,)
+    elif isinstance(raw, (list, tuple)):
+        items = tuple(raw)
+    elif isinstance(raw, int):
+        items = (raw,)
+    else:
+        raise TypeError
+    devices: list[str] = []
+    for entry in items:
+        if isinstance(entry, bool):
+            raise TypeError
+        if isinstance(entry, int):
+            if entry < 0:
+                raise ValueError
+            token = str(entry)
+            if token in devices:
+                raise ValueError
+            devices.append(token)
+            continue
+        if not isinstance(entry, str):
+            raise TypeError
+        stripped = entry.strip()
+        if not stripped:
+            devices.clear()
+            continue
+        for part in stripped.split(","):
+            token = part.strip()
+            if not token:
+                continue
+            if token.startswith("-") and token[1:].isdecimal():
+                raise ValueError
+            if token in devices:
+                raise ValueError
+            devices.append(token)
+    return tuple(devices)
+
+
+def _eligible(raw: object) -> str | tuple[str, ...]:
+    if isinstance(raw, str) and raw.strip().lower() == "all":
+        return "all"
+    if (
+        isinstance(raw, (list, tuple))
+        and len(raw) == 1
+        and isinstance(raw[0], str)
+        and raw[0].strip().lower() == "all"
+    ):
+        return "all"
+    devices = _devices(raw)
+    if not devices or any(item.lower() == "all" for item in devices):
+        raise ValueError
+    return devices
 
 
 def _ids(raw: object) -> tuple[int, ...]:
@@ -173,7 +274,14 @@ COMMON = (
         ("--socket",),
         str,
         "/run/canhazgpu/control.sock",
-        "Host service socket.",
+        "Host service admin socket.",
+    ),
+    Option(
+        "client_socket",
+        ("--client-socket",),
+        str,
+        None,
+        "Optional unprivileged client service socket.",
     ),
     Option(
         "db_path",
@@ -184,6 +292,13 @@ COMMON = (
     ),
     Option(
         "group", ("--group",), str, None, "Group permitted to connect to the socket."
+    ),
+    Option(
+        "client_group",
+        ("--client-group",),
+        str,
+        None,
+        "Group permitted to connect to the client socket.",
     ),
     Option(
         "backend", ("--backend",), str, "sqlite", "Storage backend (sqlite or redis)."
@@ -244,8 +359,43 @@ _NONBLOCK = Option(
     "Fail immediately if GPUs are unavailable.",
 )
 _WAIT = Option("wait", ("--wait", "-w"), str, "", "Maximum time to wait for GPUs.")
+_ROLE = Option(
+    "role", ("--role",), str, "agent", "Request role (judge, agent, or low)."
+)
+_PRIORITY = Option(
+    "priority",
+    ("--priority",),
+    "opt_int",
+    None,
+    "Optional numeric queue priority override.",
+)
+_CLEAN_VRAM = Option(
+    "clean_vram",
+    ("--clean-vram",),
+    bool,
+    False,
+    "Pause standby signal and verify <= 4 MiB VRAM before grant.",
+)
+_IDLE_PROFILE = Option(
+    "idle_profile",
+    ("--idle-profile",),
+    str,
+    "normal",
+    "Idle telemetry profile (normal or strict).",
+)
 _JSON = Option("json_output", ("--json", "-j"), bool, False, "Output JSON.", "json")
-_SELECTION = (_GPU_COUNT, _GPU_IDS, _LABEL, _NOTE, _NONBLOCK, _WAIT)
+_SELECTION = (
+    _GPU_COUNT,
+    _GPU_IDS,
+    _LABEL,
+    _NOTE,
+    _NONBLOCK,
+    _WAIT,
+    _ROLE,
+    _PRIORITY,
+    _CLEAN_VRAM,
+    _IDLE_PROFILE,
+)
 _POOL_GPU_COUNT = Option(
     "gpus", ("--gpus", "-g"), int, 0, "Number of host GPU indices in the pool."
 )
@@ -259,6 +409,39 @@ _SIGNAL_VRAM = Option(
     None,
     "Signal per GPU, for example 512MiB or 0 to disable.",
 )
+_ELIGIBLE_GPUS = Option(
+    "eligible_gpus",
+    ("--eligible-gpus", "--eligible"),
+    "eligible",
+    None,
+    "Eligible GPUs: 'all' or comma-separated/repeated UUIDs or indices.",
+)
+_EXCLUDED_GPUS = Option(
+    "excluded_gpus",
+    ("--excluded-gpus", "--excluded"),
+    "devices",
+    (),
+    "Excluded GPU UUIDs or indices, comma-separated or repeated.",
+)
+_MAX_GPUS = Option(
+    "max_gpus",
+    ("--max-gpus",),
+    "opt_pos_int",
+    None,
+    "Maximum GPUs concurrently held by the pool (or 'none' to clear).",
+)
+_STANDBY_GPUS = Option(
+    "standby_gpus",
+    ("--standby-gpus",),
+    "opt_nonneg_int",
+    None,
+    "Number of warm-reserved standby GPUs holding VRAM signals.",
+)
+_TARGET_GPU = Option("gpu", ("--gpu",), str, "", "GPU UUID or host index.")
+_PIN_ROLE = Option(
+    "role", ("--role",), str, "", "Pin GPU to a role (judge, agent, or low)."
+)
+_PIN_OWNER = Option("owner", ("--owner",), str, "", "Pin GPU to a user or agent label.")
 
 COMMANDS: dict[str, tuple[Option, ...]] = {
     "admin": (
@@ -275,6 +458,27 @@ COMMANDS: dict[str, tuple[Option, ...]] = {
     "run": (
         *_SELECTION,
         Option("timeout", ("--timeout", "-t"), str, "", "Workload execution timeout."),
+        Option(
+            "on_contention",
+            ("--on-contention",),
+            str,
+            "ignore",
+            "Post-run anti-contention policy (ignore, wait_idle, wait_and_retry, find_another_gpu).",
+        ),
+        Option(
+            "max_retries",
+            ("--max-retries",),
+            int,
+            1,
+            "Maximum retries for retry anti-contention policies.",
+        ),
+        Option(
+            "receipt_path",
+            ("--receipt-path",),
+            str,
+            None,
+            "Write a JSON run quality receipt to this path.",
+        ),
     ),
     "reserve": (
         *_SELECTION,
@@ -289,6 +493,12 @@ COMMANDS: dict[str, tuple[Option, ...]] = {
         ),
     ),
     "release": (_GPU_IDS,),
+    "fence": (
+        _TARGET_GPU,
+        Option("reason", ("--reason",), str, "", "Reason for fencing the GPU."),
+        _JSON,
+    ),
+    "unfence": (_TARGET_GPU, _JSON),
     "status": (
         _JSON,
         Option(
@@ -314,8 +524,24 @@ COMMANDS: dict[str, tuple[Option, ...]] = {
         Option("port", ("--port", "-p"), int, 8080, "Dashboard listen port."),
         Option("demo", ("--demo",), bool, False, "Show simulated GPU data."),
     ),
-    "pool.create": (_POOL_GPU_COUNT, _POOL_PROVIDER, replace(_SIGNAL_VRAM, default=0)),
-    "pool.set": (_SIGNAL_VRAM,),
+    "pool.create": (
+        _POOL_GPU_COUNT,
+        _POOL_PROVIDER,
+        replace(_SIGNAL_VRAM, default=0),
+        _ELIGIBLE_GPUS,
+        _EXCLUDED_GPUS,
+        _MAX_GPUS,
+        _STANDBY_GPUS,
+    ),
+    "pool.set": (
+        _SIGNAL_VRAM,
+        _ELIGIBLE_GPUS,
+        _EXCLUDED_GPUS,
+        _MAX_GPUS,
+        _STANDBY_GPUS,
+    ),
+    "pool.pin": (_TARGET_GPU, _PIN_ROLE, _PIN_OWNER, _JSON),
+    "pool.unpin": (_TARGET_GPU, _JSON),
     "pool.status": (_JSON,),
 }
 _SETTINGS = frozenset(field.name for field in fields(Settings))
@@ -393,7 +619,15 @@ def resolve(
         key = option.key or flag
         aliases: tuple[str, ...]
         if option not in COMMON:
-            aliases = (f"{command}.{key}",)
+            long_aliases = tuple(
+                alt.removeprefix("--")
+                for alt in option.flags[1:]
+                if alt.startswith("--")
+            )
+            aliases = (
+                f"{command}.{key}",
+                *(f"{command}.{alt}" for alt in long_aliases),
+            )
         else:
             aliases = (key, option.name, flag, f"service.{key}", f"service.{flag}")
         keys = tuple(
@@ -427,10 +661,20 @@ def resolve(
             environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
         )
         params["launch_path"] = str(state_home / "canhazgpu/launch.json")
-    for name in ("socket", "db_path", "launch_path", "log_path"):
+    for name in ("client_socket", "client_group", "log_path"):
+        if params[name] == "":
+            params[name] = None
+    for name in ("socket", "client_socket", "db_path", "launch_path", "log_path"):
         if params[name] is not None:
             params[name] = str(Path(params[name]).expanduser().absolute())
-    for name in ("socket", "db_path", "launch_path", "log_path"):
+    for name in (
+        "socket",
+        "client_socket",
+        "client_group",
+        "db_path",
+        "launch_path",
+        "log_path",
+    ):
         if name in supplied:
             supplied[name] = params[name]
         if name in cli:
@@ -445,6 +689,32 @@ def resolve(
         raise ValueError(
             "memory threshold and Redis database must be nonnegative and Redis port in 1–65535"
         )
+    if "role" in params:
+        role_value = params["role"]
+        if command == "pool.pin":
+            if role_value and role_value not in ALL_ROLES:
+                raise ValueError(
+                    f"invalid role {role_value!r}: expected one of {', '.join(sorted(ALL_ROLES))}"
+                )
+        elif role_value not in ALL_ROLES:
+            raise ValueError(
+                f"invalid role {role_value!r}: expected one of {', '.join(sorted(ALL_ROLES))}"
+            )
+    if "idle_profile" in params and params["idle_profile"] not in IDLE_PROFILES:
+        raise ValueError(
+            f"invalid idle profile {params['idle_profile']!r}: expected 'normal' or 'strict'"
+        )
+    if (
+        "on_contention" in params
+        and params["on_contention"] not in CONTENTION_POLICIES
+    ):
+        raise ValueError(
+            "invalid contention policy "
+            f"{params['on_contention']!r}: expected one of "
+            f"{', '.join(sorted(CONTENTION_POLICIES))}"
+        )
+    if "max_retries" in params and params["max_retries"] < 0:
+        raise ValueError("max_retries must be a nonnegative integer")
     settings = Settings(
         **{key: value for key, value in params.items() if key in _SETTINGS}
     )
