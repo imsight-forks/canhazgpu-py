@@ -104,6 +104,16 @@ The arbiter SHALL expose `report_contention`, marking a GPU `EXTERNAL_BUSY` unti
 - **WHEN** Watchdog clears its fence with `unfence(gpu_uuid, owner="watchdog")`
 - **THEN** the GPU stays `FENCED` and status lists `operator` as the remaining owner
 
+### Requirement: Report unsettled leases when fencing an occupied device
+
+The arbiter SHALL preserve existing leases when adding a fence and report whether any lease for the device is still unsettled at the point where the fence takes effect.
+
+#### Scenario: The repair caller observes the prior lease drain
+
+- **GIVEN** an agent has a running lease when Watchdog fences the GPU
+- **WHEN** the agent later releases the lease and Watchdog repeats its fence request
+- **THEN** the first response reports an unsettled lease and the later response confirms that it has drained while the device remains fenced
+
 ### Requirement: Verify a strict judge grant with the live process identity
 
 The read-only `verify_grant` operation SHALL be admin-only and return just a `verified` boolean. A true result requires a matching grant ID, GPU UUID, PID, process start tick, and boot ID for a live process holding an active, unreleased, nonpartial judge run lease with `clean_vram=true` and `idle_profile="strict"`. Expired leases and fenced or quarantined GPUs SHALL fail verification.

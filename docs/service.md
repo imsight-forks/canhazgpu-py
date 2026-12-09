@@ -38,6 +38,7 @@ These operations use the service's newline-delimited JSON protocol. Send an enve
 - Supply `eligible_uuids` with `count` in a `claim` request to select from a non-empty list of physical GPU UUIDs. The service still applies pool membership, exclusions, pins, and clean VRAM checks. Leave out exact selections `ids` and `uuids` when using this list. A pending request retains its original candidate list.
 - Use the admin socket for `verify_grant` with `grant`, `gpu_uuid`, `pid`, `start_ticks`, and `boot_id`. The operation returns only `{"verified": true}` or `{"verified": false}`. A successful verification confirms that the exact live process owns an active judge run lease obtained with strict idle checks and a clean VRAM handoff. The operation reads state without extending the lease.
 - Use the admin socket for `fence` and `unfence` with `gpu_uuid` and an optional `owner` label, plus `reason` when fencing. Use a stable separate owner label for each coordinating subsystem, such as `watchdog`. Omitting it uses `operator`. Removing an owner's fence leaves other owners' fences in force. The `fence_owners` list in status identifies the remaining owners.
+- The `fence` response includes `lease_active`, sampled when the fence is committed. A true value means a prior lease remains unsettled. The fence prevents new claims but does not terminate existing owners. Repeat the same owner-scoped fence to confirm the old lease has drained before starting physical maintenance.
 
 ## VRAM signal driver and ownership
 

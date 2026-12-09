@@ -895,6 +895,18 @@ def test_owner_fences_persist_and_clear_independently(tmp_path: Path) -> None:
     assert claim(recovered, "free", ALICE, nonblock=True)["uuids"] == ["fake:0"]
 
 
+def test_fence_reports_unsettled_leases_until_release(tmp_path: Path) -> None:
+    engine = fake_pool(tmp_path / "state.sqlite", Clock(), count=1)
+    grant = claim(engine, "agent", ALICE, kind="run", nonblock=True)
+    fence = {"gpu": "fake:0", "owner": "watchdog", "reason": "maintenance"}
+
+    assert engine.dispatch("fence", fence, BOB)["lease_active"] is True
+    assert claim(engine, "waiting", BOB, nonblock=True)["state"] == "busy"
+    assert engine.dispatch("complete", {"grant": grant["grant"]}, ALICE)["active"]
+    assert engine.dispatch("fence", fence, BOB)["lease_active"] is False
+    assert claim(engine, "still-fenced", ALICE, nonblock=True)["state"] == "busy"
+
+
 def test_status_reports_external_busy_not_error_on_legacy_signaled_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

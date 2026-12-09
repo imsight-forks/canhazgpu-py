@@ -2086,6 +2086,12 @@ class Engine:
                 fences=fences,
             )
             state.device_states[uuid] = record
+            # A fence preserves any pre-existing grant. Report it while holding
+            # the same transaction that bars new grants, so a repair can wait.
+            lease_active = any(
+                lease.device == uuid or (not lease.device and gpu == index)
+                for gpu, lease in state.leases.items()
+            )
             if index is not None and index in state.signals:
                 state.signals[index] = replace(
                     state.signals[index],
@@ -2107,6 +2113,7 @@ class Engine:
             "fenced_by": peer.user,
             "owner": owner,
             "fence_owners": sorted(record.fences),
+            "lease_active": lease_active,
         }
 
     def _unfence(self, params: dict[str, Any]) -> dict[str, Any]:
