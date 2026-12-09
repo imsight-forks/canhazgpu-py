@@ -610,6 +610,8 @@ def resolve(
 ) -> Resolved:
     """Resolve command settings in CLI, environment, file, default order."""
     environ = os.environ if environ is None else environ
+    if "XDG_STATE_HOME" in environ and not environ["XDG_STATE_HOME"].strip():
+        raise ValueError("XDG_STATE_HOME must not be empty")
     selected = explicit.get("config", environ.get(f"{_ENV_PREFIX}CONFIG"))
     file = _file_values(selected)
     params: dict[str, Any] = {}
@@ -658,6 +660,11 @@ def resolve(
             params[option.name] = option.default
             continue
         supplied[option.name] = params[option.name] = value
+    for name in ("group", "client_group", "receipt_path"):
+        if name in supplied and not str(params[name] or "").strip():
+            raise ValueError(f"{name.replace('_', '-')} must not be empty")
+    if params.get("nonblock") and "wait" in supplied:
+        raise ValueError("--nonblock and --wait cannot be combined")
     if params["launch_path"] is None:
         state_home = Path(
             environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
@@ -706,10 +713,7 @@ def resolve(
         raise ValueError(
             f"invalid idle profile {params['idle_profile']!r}: expected 'normal' or 'strict'"
         )
-    if (
-        "on_contention" in params
-        and params["on_contention"] not in CONTENTION_POLICIES
-    ):
+    if "on_contention" in params and params["on_contention"] not in CONTENTION_POLICIES:
         raise ValueError(
             "invalid contention policy "
             f"{params['on_contention']!r}: expected one of "

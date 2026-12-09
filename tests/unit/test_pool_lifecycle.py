@@ -10,14 +10,25 @@ import pytest
 
 from canhazgpu import pools
 from canhazgpu.pools import PoolSignals
-from canhazgpu.providers import GPUObservation, GPUProcess, observe
+from canhazgpu.providers import GPUObservation, GPUProcess, observe, parse_nvidia
 from canhazgpu.reservations import Engine, ReservationError
-from canhazgpu.state import Peer, SQLiteStore
+from canhazgpu.state import DeviceStateRecord, Peer, SQLiteStore
 from canhazgpu.vram import SignalError, SignalManager
 
 MIB = 1024**2
 OWNER = Peer(1000, 123, 42, "boot", "owner")
 OTHER = Peer(1001, 124, 42, "boot", "other")
+
+
+@pytest.mark.parametrize("utilization", ["[N/A]", "N/A", ""])
+def test_missing_nvidia_utilization_preserves_device_but_prevents_idle_grant(
+    utilization: str,
+) -> None:
+    devices = parse_nvidia(f"5, GPU-physical, NVIDIA B200, {utilization}, 4\n", "")
+    assert devices[5].identity == "GPU-physical"
+    assert devices[5].utilization is None
+    assert not devices[5].is_strict_idle()
+    assert not devices[5].is_normal_idle()
 
 
 class LimitedManager(SignalManager):
@@ -26,10 +37,19 @@ class LimitedManager(SignalManager):
     limit = 2048 * MIB
     restricted = "fake:1"
 
-    def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+    def resize(
+        self,
+        provider: str,
+        identity: str,
+        requested_bytes: int,
+        *,
+        expected_epoch: int | None = None,
+    ) -> int:
         if identity == self.restricted and requested_bytes > self.limit:
             raise SignalError("Test GPU has insufficient capacity")
-        return super().resize(provider, identity, requested_bytes)
+        return super().resize(
+            provider, identity, requested_bytes, expected_epoch=expected_epoch
+        )
 
 
 @pytest.fixture(autouse=True)
@@ -42,9 +62,151 @@ def operation(engine: Engine, name: str, **params: Any) -> Any:
     return engine.dispatch(name, params, OWNER)
 
 
+@pytest.mark.parametrize("hold", ["fence", "report_contention"])
+def test_stale_growth_after_gpu_hold_is_discarded(tmp_path: Path, hold: str) -> None:
+    entered, resume = Event(), Event()
+
+    class PausedManager(SignalManager):
+        def resize(
+            self,
+            provider: str,
+            identity: str,
+            requested_bytes: int,
+            *,
+            expected_epoch: int | None = None,
+        ) -> int:
+            if requested_bytes:
+                entered.set()
+                assert resume.wait(3)
+            return super().resize(
+                provider, identity, requested_bytes, expected_epoch=expected_epoch
+            )
+
+    store = SQLiteStore(tmp_path / "state")
+    manager = PausedManager()
+    signals = PoolSignals(store, manager=manager)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(
+        engine,
+        "pool_create",
+        gpus=1,
+        provider="fake",
+        eligible_gpus=["fake:0"],
+        signal_bytes=512 * MIB,
+    )
+    operation(engine, "pool_start")
+    pool = store.snapshot().pool
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(signals._resize, ("fake", "fake:0"), 512 * MIB, pool)
+        try:
+            assert entered.wait(3)
+            operation(engine, hold, gpu_uuid="fake:0")
+        finally:
+            resume.set()
+        assert pending.result(timeout=3) is None
+    assert manager.actual("fake", "fake:0") == 0
+    assert store.snapshot().device_states["fake:0"].status == (
+        "FENCED" if hold == "fence" else "EXTERNAL_BUSY"
+    )
+
+
+def test_signal_growth_rechecks_active_leases_and_pool_capacity(tmp_path: Path) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(engine, "pool_create", gpus=2, provider="fake", max_gpus=1)
+    operation(engine, "pool_start")
+    operation(
+        engine, "claim", request_id="judge", ids=[0], role="judge", clean_vram=True
+    )
+    pool = store.snapshot().pool
+    assert signals._resize(("fake", "fake:0"), MIB, pool) is None
+    assert signals._resize(("fake", "fake:1"), MIB, pool) is None
+    assert signals._manager.owned() == {}
+
+
+def test_stale_probe_cannot_overwrite_a_new_lease_or_recovered_gpu(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(engine, "pool_create", gpus=1, provider="fake")
+    operation(engine, "pool_start")
+    before = store.snapshot()
+    operation(engine, "claim", request_id="new", ids=[0])
+    stale = DeviceStateRecord("fake:0", "EXTERNAL_BUSY", updated_at=1)
+    signals._publish(before.pool, before.device_states, {}, {"fake:0": stale})
+    assert store.snapshot().device_states["fake:0"].status == "LEASED"
+    operation(engine, "release", ids=[0])
+    with store.transaction() as state:
+        state.device_states["fake:0"] = stale
+    before = store.snapshot()
+    with store.transaction() as state:
+        state.device_states["fake:0"] = DeviceStateRecord(
+            "fake:0", "IDLE", updated_at=2
+        )
+    signals._publish(before.pool, before.device_states, {}, {"fake:0": stale})
+    assert store.snapshot().device_states["fake:0"].status == "IDLE"
+
+
+def test_missing_noncontiguous_uuid_does_not_invent_index_zero(tmp_path: Path) -> None:
+    missing = False
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        inventory = observe(provider, 8)
+        return {i: row for i, row in inventory.items() if not (missing and i == 5)}
+
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store, probe)
+    engine = Engine(store, probe=probe, signals=signals, alive=lambda _: True)
+    operation(
+        engine, "pool_create", provider="fake", eligible_gpus=[5, 7], signal_bytes=MIB
+    )
+    operation(engine, "pool_start")
+    missing = True
+    signals.reconcile()
+    state = store.snapshot()
+    assert 0 not in state.signals and 7 in state.signals
+    missing_row = next(
+        row for row in signals.status(state)["devices"] if row["uuid"] == "fake:5"
+    )
+    assert missing_row["gpu_id"] is None and not missing_row["ready"]
+    assert missing_row["error"]
+    status = operation(engine, "status")
+    assert next(row for row in status if row["uuid"] == "fake:5")["gpu_id"] is None
+
+
+def test_parallel_status_probes_coalesce_but_clean_checks_are_fresh(
+    tmp_path: Path,
+) -> None:
+    probes = 0
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        nonlocal probes
+        probes += 1
+        return observe(provider, count)
+
+    store = SQLiteStore(tmp_path / "state")
+    signals = PoolSignals(store, probe, observation_ttl_s=5)
+    engine = Engine(store, signals=signals, alive=lambda _: True)
+    operation(engine, "pool_create", provider="fake", gpus=1)
+    pool = store.snapshot().pool
+    probes = 0
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        assert all(
+            result[0]
+            for result in executor.map(lambda _: signals.read_devices(pool), range(8))
+        )
+    assert probes == 1
+    signals.read_devices(pool, fresh=True)
+    assert probes == 2
+
+
 def test_pool_stop_drains_grants_but_cancels_partial_holds(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path / "state")
-    engine = Engine(store, alive=lambda peer: peer != OWNER)
+    owner_live = True
+    engine = Engine(store, alive=lambda peer: peer != OWNER or owner_live)
     assert operation(engine, "pool_status")["phase"] == "absent"
     assert (
         operation(
@@ -84,6 +246,7 @@ def test_pool_stop_drains_grants_but_cancels_partial_holds(tmp_path: Path) -> No
         operation(engine, "pool_status")["devices"][0]["actual_signal_bytes"]
         == 512 * MIB
     )
+    owner_live = False
     operation(engine, "complete", grant=run["grant"])
     engine.signals.reconcile()
     assert operation(engine, "pool_status")["phase"] == "stopped"
@@ -111,15 +274,17 @@ def test_live_update_partial_readiness_and_actual_usage(tmp_path: Path) -> None:
     operation(engine, "pool_set", signal_bytes=3072 * MIB)
     signals.reconcile()
     updated = operation(engine, "pool_status")
-    assert updated["phase"] == "degraded"
+    assert updated["phase"] == "starting"
     assert [row["actual_signal_bytes"] for row in updated["devices"]] == [
         3072 * MIB,
         512 * MIB,
     ]
-    assert updated["devices"][1]["error"] and updated["devices"][0]["ready"]
+    assert updated["devices"][1]["error"] is None and updated["devices"][0]["ready"]
     assert store.snapshot().leases[1].grant == original["grant"]
     assert store.snapshot().leases[1].expires == old_expiry
     operation(engine, "release", ids=[1])
+    signals.reconcile()
+    assert operation(engine, "pool_status")["phase"] == "degraded"
     assert (
         operation(
             engine, "claim", request_id="not-ready", ids=[1], force=True, nonblock=True
@@ -144,12 +309,21 @@ def test_in_flight_reconcile_cannot_publish_old_revision(tmp_path: Path) -> None
     entered, resume = Event(), Event()
 
     class BlockingManager(SignalManager):
-        def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+        def resize(
+            self,
+            provider: str,
+            identity: str,
+            requested_bytes: int,
+            *,
+            expected_epoch: int | None = None,
+        ) -> int:
             if requested_bytes == MIB:
                 entered.set()
                 if not resume.wait(5):
                     raise TimeoutError("test resize was not released")
-            return super().resize(provider, identity, requested_bytes)
+            return super().resize(
+                provider, identity, requested_bytes, expected_epoch=expected_epoch
+            )
 
     store = SQLiteStore(tmp_path / "state")
     signals = PoolSignals(store, manager=BlockingManager())
@@ -582,17 +756,29 @@ def test_fence_drops_standby_signal_and_prevents_resignaling_until_unfence(
     # Unfencing restores GPU 0 to IDLE and allows claiming again.
     operation(engine, "unfence", gpu="fake:0")
     assert store.snapshot().device_states["fake:0"].status == "IDLE"
-    grant = operation(engine, "claim", request_id="after-unfence", ids=[0], nonblock=True)
+    grant = operation(
+        engine, "claim", request_id="after-unfence", ids=[0], nonblock=True
+    )
     assert grant["state"] == "granted"
     assert grant["ids"] == [0]
 
 
-def test_fence_persists_when_signal_release_fails(tmp_path: Path) -> None:
+@pytest.mark.parametrize("hold", ["fence", "report_contention"])
+def test_fence_persists_when_signal_release_fails(tmp_path: Path, hold: str) -> None:
     class DriverFailure(SignalManager):
-        def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+        def resize(
+            self,
+            provider: str,
+            identity: str,
+            requested_bytes: int,
+            *,
+            expected_epoch: int | None = None,
+        ) -> int:
             if requested_bytes == 0:
                 raise SignalError("driver release failed")
-            return super().resize(provider, identity, requested_bytes)
+            return super().resize(
+                provider, identity, requested_bytes, expected_epoch=expected_epoch
+            )
 
     store = SQLiteStore(tmp_path / "state")
     signals = PoolSignals(store, manager=DriverFailure())
@@ -602,10 +788,13 @@ def test_fence_persists_when_signal_release_fails(tmp_path: Path) -> None:
     signals.reconcile()
     assert signals.actual_bytes("fake", "fake:0") == 512 * MIB
 
-    with pytest.raises(SignalError, match="driver release failed"):
-        operation(engine, "fence", gpu="fake:0", owner="watchdog")
-
-    assert store.snapshot().device_states["fake:0"].status == "FENCED"
+    reply = operation(engine, hold, gpu="fake:0", owner="watchdog")
+    if hold == "fence":
+        assert reply["lease_active"] is False
+    assert store.snapshot().device_states["fake:0"].status == (
+        "FENCED" if hold == "fence" else "EXTERNAL_BUSY"
+    )
+    assert store.snapshot().signals[0].error == "driver release failed"
     assert (
         operation(engine, "claim", request_id="hold", nonblock=True)["state"] == "busy"
     )
@@ -707,6 +896,7 @@ def test_clean_vram_handoff_racing_with_in_flight_reconcile(
         reconciling = executor.submit(signals.reconcile)
         try:
             assert entered.wait(2)
+
             # Reconcile holds allocation.lock with actual == 0 and _working == 1.
             # Start clean_vram_handoff concurrently; it must increment _working to 2,
             # wait for allocation.lock, and immediately zero the new signal cleanly.

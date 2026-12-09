@@ -145,6 +145,52 @@ def test_aliases_and_usage_errors() -> None:
     assert "literal -- separator" in missing_payload.stderr
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["fence", "0", "--gpu", "1"],
+        ["unfence", "0", "--gpu", "1"],
+        ["pool", "pin", "0", "--gpu", "1", "--role", "agent"],
+        ["pool", "unpin", "0", "--gpu", "1"],
+        ["reserve", "--nonblock", "--wait", "1s"],
+        ["service", "start", "--group", ""],
+        ["service", "start", "--client-group", ""],
+        ["run", "--receipt-path", "", "--", "true"],
+    ],
+)
+def test_invalid_or_conflicting_options_fail_before_service_contact(
+    args: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        command.service,
+        "call",
+        lambda *_, **__: pytest.fail("Invalid command contacted the service"),
+    )
+    monkeypatch.setattr(
+        command.service,
+        "start",
+        lambda *_, **__: pytest.fail("Invalid command started the service"),
+    )
+    result = CliRunner().invoke(command.cli, args)
+    assert result.exit_code != 0
+
+
+def test_empty_state_home_is_rejected() -> None:
+    with pytest.raises(ValueError, match="XDG_STATE_HOME must not be empty"):
+        resolve("status", {}, {"XDG_STATE_HOME": ""})
+
+
+def test_fenced_device_is_explicit_in_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        command.service,
+        "call",
+        lambda *_, **__: [{"gpu_id": 0, "uuid": "fake:0", "status": "FENCED"}],
+    )
+    result = CliRunner().invoke(command.cli, ["status", "--no-color"])
+    assert result.exit_code == 0
+    assert "FENCED" in result.output and "UNKNOWN" not in result.output
+
+
 def test_inherited_flags_boolean_values_and_waited_stdout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

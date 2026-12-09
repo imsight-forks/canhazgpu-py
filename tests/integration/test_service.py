@@ -1,13 +1,17 @@
 """Exercise the installed allocator lifecycle over a real Unix socket."""
 
+import json
 import os
 import signal
 import socket
 import stat
 import struct
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
@@ -16,6 +20,7 @@ from canhazgpu.config import Settings
 from canhazgpu.service import (
     ServiceError,
     ServiceUnavailable,
+    _peer_scope,
     call,
     restart,
     selected_socket,
@@ -42,6 +47,143 @@ def settings_at(root: Path) -> Settings:
         foreground=False,
         launch_path=str(root / "launch.json"),
     )
+
+
+def test_group_socket_peers_receive_client_privileges() -> None:
+    assert _peer_scope("admin", 1001, 1000) == "client"
+    assert _peer_scope("admin", 1000, 1000) == "admin"
+    assert _peer_scope("admin", 0, 1000) == "admin"
+    assert _peer_scope("client", 1000, 1000) == "client"
+
+
+@contextmanager
+def _delayed_service(settings: Settings, root: Path):
+    code = """import json, sys, time
+from pathlib import Path
+from canhazgpu.config import Settings
+from canhazgpu.pools import PoolSignals
+from canhazgpu.service import _serve
+root = Path(sys.argv[2])
+original = PoolSignals._observe
+def delayed(self, pool, **kwargs):
+    if (root / "pause").exists():
+        (root / "entered").touch()
+        deadline = time.monotonic() + 5
+        while not (root / "resume").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return original(self, pool, **kwargs)
+PoolSignals._observe = delayed
+_serve(Settings(**json.loads(sys.argv[1])), "slow-test")
+"""
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, json.dumps(asdict(settings)), str(root)]
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not status(settings)["running"] and time.monotonic() < deadline:
+            assert process.poll() is None
+            time.sleep(0.01)
+        assert status(settings)["running"]
+        yield
+    finally:
+        (root / "resume").touch()
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=10)
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_slow_claim_keeps_admin_responsive_and_aborts_disconnected_grant(
+    tmp_path: Path, disconnect: bool
+) -> None:
+    settings = settings_at(tmp_path)
+    with _delayed_service(settings, tmp_path):
+        call(
+            settings.socket,
+            "pool_create",
+            provider="fake",
+            eligible_gpus=["fake:0", "fake:1"],
+        )
+        call(settings.socket, "pool_start")
+        (tmp_path / "pause").touch()
+        params = {
+            "request_id": "slow",
+            "kind": "run",
+            "count": 1,
+            "clean_vram": True,
+            "eligible_uuids": ["fake:0"],
+        }
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(settings.socket)
+            connection.sendall(
+                json.dumps(
+                    {"version": 1, "operation": "claim", "params": params}
+                ).encode()
+                + b"\n"
+            )
+            deadline = time.monotonic() + 3
+            while not (tmp_path / "entered").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (tmp_path / "entered").exists()
+            started = time.monotonic()
+            assert call(settings.socket, "verify_grant", grant="unknown") == {
+                "verified": False
+            }
+            assert (
+                call(settings.socket, "fence", gpu_uuid="fake:1")["status"] == "FENCED"
+            )
+            assert time.monotonic() - started < 1
+            if disconnect:
+                connection.shutdown(socket.SHUT_RDWR)
+                connection.close()
+            (tmp_path / "resume").touch()
+            if not disconnect:
+                with connection.makefile("rb") as reader:
+                    reply = json.loads(reader.readline())
+                assert reply["result"]["state"] == "granted"
+                call(settings.socket, "abort", grant=reply["result"]["grant"])
+        deadline = time.monotonic() + 3
+        while call(settings.socket, "fence", gpu_uuid="fake:0")["lease_active"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+
+def test_restart_drains_idle_client_before_rebinding(tmp_path: Path) -> None:
+    settings = settings_at(tmp_path)
+    start(settings)
+    try:
+        with socket.socket(socket.AF_UNIX) as idle:
+            idle.connect(settings.socket)
+            started = time.monotonic()
+            assert restart(settings, {})["running"]
+            assert time.monotonic() - started < 10
+        assert status(settings)["running"]
+    finally:
+        stop(settings)
+
+
+@pytest.mark.parametrize("dual", [False, True])
+def test_group_socket_directories_are_traversable(tmp_path: Path, dual: bool) -> None:
+    settings = replace(
+        settings_at(tmp_path),
+        socket=str(tmp_path / "sockets" / "admin.sock"),
+        group=str(os.getgid()),
+    )
+    if dual:
+        settings = replace(
+            settings, client_socket=str(tmp_path / "agents" / "nested" / "client.sock")
+        )
+    start(settings)
+    try:
+        endpoint = Path(settings.client_socket or settings.socket)
+        assert stat.S_IMODE(endpoint.parent.stat().st_mode) == 0o750
+        assert endpoint.parent.stat().st_gid == os.getgid()
+        assert stat.S_IMODE(endpoint.stat().st_mode) == 0o660
+        if dual:
+            assert stat.S_IMODE(Path(settings.socket).stat().st_mode) == 0o600
+            assert stat.S_IMODE(endpoint.parent.parent.stat().st_mode) == 0o750
+    finally:
+        stop(settings)
 
 
 def test_lifecycle_reuses_flag_settings_and_manual_grant(tmp_path: Path) -> None:

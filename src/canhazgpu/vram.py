@@ -24,8 +24,23 @@ class SignalError(RuntimeError):
 class SignalAllocator(Protocol):
     """Adjust and inspect the live allocations owned by the service."""
 
-    def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+    def resize(
+        self,
+        provider: str,
+        identity: str,
+        requested_bytes: int,
+        *,
+        expected_epoch: int | None = None,
+    ) -> int:
         """Resize an allocation and return the resulting owned bytes."""
+        ...
+
+    def epoch(self, provider: str, identity: str) -> int:
+        """Return the current mutation generation for a physical device."""
+        ...
+
+    def invalidate(self, provider: str, identity: str) -> int:
+        """Invalidate queued growth and return the new mutation generation."""
         ...
 
     def actual(self, provider: str, identity: str) -> int:
@@ -169,6 +184,7 @@ class _OwnedAllocation:
     device: _NvidiaDevice | None = None
     handles: list[int] = field(default_factory=list)
     size: int = 0
+    epoch: int = 0
 
 
 class SignalManager:
@@ -185,7 +201,53 @@ class SignalManager:
         self._state_lock = Lock()
         self._allocations: dict[tuple[str, str], _OwnedAllocation] = {}
 
-    def resize(self, provider: str, identity: str, requested_bytes: int) -> int:
+    def epoch(self, provider: str, identity: str) -> int:
+        """Return the device generation without waiting for native operations.
+
+        Parameters
+        ----------
+        provider, identity
+            Provider and physical device identity.
+
+        Returns
+        -------
+        int
+            Current generation, initially zero.
+        """
+        with self._state_lock:
+            allocation = self._allocations.setdefault(
+                (provider, identity), _OwnedAllocation()
+            )
+            return allocation.epoch
+
+    def invalidate(self, provider: str, identity: str) -> int:
+        """Invalidate pending growth without waiting for native operations.
+
+        Parameters
+        ----------
+        provider, identity
+            Provider and physical device identity.
+
+        Returns
+        -------
+        int
+            New monotonically increasing generation.
+        """
+        with self._state_lock:
+            allocation = self._allocations.setdefault(
+                (provider, identity), _OwnedAllocation()
+            )
+            allocation.epoch += 1
+            return allocation.epoch
+
+    def resize(
+        self,
+        provider: str,
+        identity: str,
+        requested_bytes: int,
+        *,
+        expected_epoch: int | None = None,
+    ) -> int:
         """Adjust the owned allocation for one physical GPU.
 
         Parameters
@@ -196,6 +258,8 @@ class SignalManager:
             Stable physical device identifier supplied by the provider.
         requested_bytes : int
             Minimum signal size in bytes. Zero releases the owned allocation.
+        expected_epoch : int | None
+            Only grow if this device generation is still current.
 
         Returns
         -------
@@ -225,16 +289,29 @@ class SignalManager:
         with self._state_lock:
             allocation = self._allocations.get(key)
             if allocation is None:
-                if requested_bytes == 0:
-                    return 0
                 allocation = _OwnedAllocation()
                 self._allocations[key] = allocation
 
         with allocation.lock:
+            if (
+                requested_bytes
+                and expected_epoch is not None
+                and allocation.epoch != expected_epoch
+            ):
+                return allocation.size
             if provider == "fake":
                 self._set_size(allocation, requested_bytes)
             else:
                 self._resize_nvidia(allocation, identity, requested_bytes)
+            if (
+                requested_bytes
+                and expected_epoch is not None
+                and allocation.epoch != expected_epoch
+            ):
+                if provider == "fake":
+                    self._set_size(allocation, 0)
+                else:
+                    self._resize_nvidia(allocation, identity, 0)
             return allocation.size
 
     def pause(self, provider: str, identity: str) -> int:

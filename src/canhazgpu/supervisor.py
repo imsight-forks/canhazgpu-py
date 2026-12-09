@@ -18,9 +18,8 @@ from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict
 
 from .config import CONTENTION_POLICIES, Settings
-from .projections import format_duration
 from .providers import STRICT_IDLE_MEMORY_MIB
-from .service import ServiceError, call
+from .service import ServiceError, ServiceUnavailable, call
 
 _STARTUP_TIMEOUT = 20.0
 _HEARTBEAT = 60.0
@@ -31,7 +30,9 @@ _CONTENTION_POLL = 1.0
 _WAIT_IDLE_POLL = 0.2
 _DEFAULT_COOLDOWN_S = 30.0
 
-type AcquireCallback = Callable[[list[str], float | None], tuple[str, list[int], list[str]]]
+type AcquireCallback = Callable[
+    [list[str], float | None], tuple[str, list[int], list[str]]
+]
 type RunQuality = Literal["good", "degraded"]
 
 
@@ -251,7 +252,7 @@ class ContentionTracker:
             memory_used_mib = max(0, int(device.get("memory_used_mib", 0)))
             signal_mib = max(0, int(device.get("signal_mib", 0)))
             net_memory_mib = max(0, memory_used_mib - signal_mib)
-            utilization_pct = max(0, int(device.get("utilization_pct", 0)))
+            utilization_pct = max(0, int(device.get("utilization_pct") or 0))
             processes = device.get("processes", ())
             has_any_process = bool(processes)
 
@@ -408,8 +409,12 @@ def wait_for_idle(
             reply = call(socket_path, "wait_idle", **params)
             if isinstance(reply, Mapping) and bool(reply.get("ready")):
                 return True
-        except ServiceError:
-            pass
+        except ServiceError as exc:
+            if (
+                not isinstance(exc, ServiceUnavailable)
+                and str(exc) != "Service is stopping"
+            ):
+                raise
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
@@ -443,15 +448,87 @@ def _report_exit(
         params["quality"] = quality
     if contention is not None:
         params["contention"] = contention
-    deadline = time.monotonic() + _EXIT_REPORT_WINDOW
+    _retry_rpc(socket_path, "complete", _EXIT_REPORT_WINDOW, **params)
+
+
+def _retry_rpc(socket_path: str, operation: str, window: float, **params: Any) -> Any:
+    deadline = time.monotonic() + window
     while True:
         try:
-            call(socket_path, "complete", **params)
-            return
-        except ServiceError:
-            if time.monotonic() >= deadline:
-                return
-            time.sleep(_RETRY)
+            return call(socket_path, operation, **params)
+        except ServiceError as exc:
+            if (
+                not isinstance(exc, ServiceUnavailable)
+                and str(exc) != "Service is stopping"
+            ):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(_RETRY, remaining))
+
+
+def _remember_children(pid: int, started: str | None, known: dict[int, str]) -> None:
+    if started is not None and _start_ticks(pid) == started:
+        for child in collect_process_tree(pid):
+            identity = _start_ticks(child)
+            if identity is not None:
+                known[child] = identity
+    for child, identity in list(known.items()):
+        if _start_ticks(child) != identity:
+            known.pop(child, None)
+
+
+def _signal_children(
+    pid: int,
+    started: str | None,
+    known: dict[int, str],
+    signum: signal.Signals,
+    *,
+    process_group: bool,
+) -> None:
+    _remember_children(pid, started, known)
+    group_sent = False
+    if process_group:
+        with suppress(ProcessLookupError, PermissionError):
+            # The direct child remains unreaped until group cleanup finishes.
+            if os.getpgid(pid) == pid:
+                for entry in Path("/proc").iterdir():
+                    if not entry.name.isdecimal():
+                        continue
+                    with suppress(OSError, ValueError, IndexError):
+                        fields = (
+                            entry.joinpath("stat")
+                            .read_text()
+                            .rpartition(") ")[2]
+                            .split()
+                        )
+                        if int(fields[2]) == pid:
+                            member = int(entry.name)
+                            identity = _start_ticks(member)
+                            if identity is not None:
+                                known[member] = identity
+                os.killpg(pid, signum)
+                group_sent = True
+    for child, identity in reversed(list(known.items())):
+        if _start_ticks(child) == identity:
+            with suppress(ProcessLookupError, PermissionError):
+                if group_sent and os.getpgid(child) == pid:
+                    continue
+                os.kill(child, signum)
+
+
+def _finish_children(
+    pid: int, started: str | None, known: dict[int, str], *, process_group: bool
+) -> None:
+    _signal_children(pid, started, known, signal.SIGKILL, process_group=process_group)
+    deadline = time.monotonic() + 5
+    while known:
+        _remember_children(pid, started, known)
+        if known and time.monotonic() >= deadline:
+            raise ServiceError("Cannot verify workload process-tree exit")
+        if known:
+            time.sleep(0.01)
 
 
 def _execute_attempt(
@@ -471,163 +548,174 @@ def _execute_attempt(
     """Run one supervised child attempt without interrupting on contention."""
     socket_path = settings.socket
     sorted_ids = sorted(ids)
-    with suppress(ServiceError):
-        call(socket_path, "heartbeat", grant=grant)
-
-    environment = os.environ.copy()
-    environment["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, sorted_ids))
-    banner = (
-        f"Reserved {len(sorted_ids)} GPU(s): "
-        f"[{' '.join(map(str, sorted_ids))}] for command execution"
-    )
-    if timeout is not None:
-        banner += f" (timeout: {format_duration(timeout)})"
-    print(banner, flush=True)
-
-    started_wall = time.time()
-    try:
-        child = subprocess.Popen(argv, env=environment)
-    except BaseException:
-        with suppress(ServiceError):
-            call(socket_path, "abort", grant=grant)
-        raise
-
+    child: subprocess.Popen[Any] | None = None
+    started: str | None = None
+    known: dict[int, str] = {}
+    settled = False
+    prior_signals: dict[signal.Signals, Any] = {}
+    interactive = False
+    with suppress(OSError, ValueError):
+        interactive = sys.stdin.isatty() or sys.stdout.isatty()
     tracker = ContentionTracker(
-        idle_profile=idle_profile,
-        memory_threshold=memory_threshold,
+        idle_profile=idle_profile, memory_threshold=memory_threshold
     )
-    seen_owned_pids: set[int] = {child.pid}
     timed_out = False
     received_signal: int | None = None
-
-    def _poll_contention() -> None:
-        seen_owned_pids.update(collect_process_tree(child.pid))
-        try:
-            sample = call(
-                socket_path,
-                "check_contention",
-                grant=grant,
-                known_pids=sorted(seen_owned_pids),
-            )
-        except ServiceError:
-            return
-        if isinstance(sample, Mapping):
-            tracker.observe(sample)
-
-    stdin_is_tty = False
-    with suppress(OSError, ValueError):
-        stdin_is_tty = sys.stdin.isatty()
-
-    def _on_signal(signum: int, _frame: object) -> None:
-        nonlocal received_signal
-        received_signal = signum
-        # On a TTY, Ctrl-C (SIGINT) is already delivered by the kernel to the
-        # foreground process group containing the child. Forward SIGTERM always,
-        # and forward SIGINT when not attached to a controlling TTY.
-        if signum == signal.SIGTERM or not stdin_is_tty:
-            with suppress(ProcessLookupError, OSError):
-                child.send_signal(signum)
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _on_signal)
-    signal.signal(signal.SIGTERM, _on_signal)
-
+    hard_deadline = float("inf")
     try:
+        heartbeat = _retry_rpc(socket_path, "heartbeat", 10, grant=grant)
+        if not isinstance(heartbeat, Mapping) or heartbeat.get("active") is not True:
+            raise ServiceError("Workload grant ended before execution")
+        environment = os.environ.copy()
+        environment["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, sorted_ids))
+        print(
+            f"Reserved {len(sorted_ids)} GPU(s): [{' '.join(map(str, sorted_ids))}] for command execution",
+            flush=True,
+        )
+        started_wall = time.time()
+        child = subprocess.Popen(
+            argv, env=environment, start_new_session=not interactive
+        )
+        started = _start_ticks(child.pid)
+        _remember_children(child.pid, started, known)
+
+        def poll_contention() -> None:
+            assert child is not None
+            _remember_children(child.pid, started, known)
+            try:
+                sample = call(
+                    socket_path,
+                    "check_contention",
+                    grant=grant,
+                    known_pids=sorted(known),
+                )
+            except ServiceError as exc:
+                if (
+                    not isinstance(exc, ServiceUnavailable)
+                    and str(exc) != "Service is stopping"
+                ):
+                    raise
+                return
+            if isinstance(sample, Mapping):
+                tracker.observe(sample)
+
+        def on_signal(signum: int, _frame: object) -> None:
+            nonlocal received_signal, hard_deadline
+            assert child is not None
+            received_signal = signum
+            hard_deadline = min(hard_deadline, time.monotonic() + _GRACE_PERIOD)
+            if signum == signal.SIGTERM or not interactive:
+                _signal_children(
+                    child.pid,
+                    started,
+                    known,
+                    signal.Signals(signum),
+                    process_group=not interactive,
+                )
+
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            prior_signals[signum] = signal.signal(signum, on_signal)
         ready = time.monotonic()
         soft_deadline = ready + timeout if timeout is not None else float("inf")
-        hard_deadline = float("inf")
-        heartbeat_at = ready + _HEARTBEAT
-        poll_at = ready
-
-        while child.poll() is None:
+        heartbeat_at, poll_at = ready + _HEARTBEAT, ready
+        while (
+            os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None
+        ):
             now = time.monotonic()
             if now >= soft_deadline:
                 timed_out = True
-                with suppress(ProcessLookupError, OSError):
-                    child.send_signal(signal.SIGINT)
+                _signal_children(
+                    child.pid,
+                    started,
+                    known,
+                    signal.SIGINT,
+                    process_group=not interactive,
+                )
                 soft_deadline = float("inf")
-                hard_deadline = now + _GRACE_PERIOD
+                hard_deadline = min(hard_deadline, now + _GRACE_PERIOD)
             if now >= hard_deadline:
-                with suppress(ProcessLookupError, OSError):
-                    child.kill()
+                _signal_children(
+                    child.pid,
+                    started,
+                    known,
+                    signal.SIGKILL,
+                    process_group=not interactive,
+                )
                 hard_deadline = float("inf")
             if now >= heartbeat_at:
                 try:
                     result = call(socket_path, "heartbeat", grant=grant)
-                    heartbeat_at = (
-                        time.monotonic() + _HEARTBEAT
-                        if result.get("active", True)
-                        else float("inf")
-                    )
-                except ServiceError:
+                    if result.get("active") is not True:
+                        raise ServiceError("Workload grant ended during execution")
+                    heartbeat_at = time.monotonic() + _HEARTBEAT
+                except ServiceError as exc:
+                    if (
+                        not isinstance(exc, ServiceUnavailable)
+                        and str(exc) != "Service is stopping"
+                    ):
+                        raise
                     heartbeat_at = time.monotonic() + _RETRY
             if now >= poll_at:
-                # Non-interrupting mid-run observation: NEVER signal or kill the
-                # workload because of foreign contention.
-                _poll_contention()
+                poll_contention()
                 poll_at = time.monotonic() + max(0.01, contention_poll_s)
-
             next_event = min(heartbeat_at, poll_at, soft_deadline, hard_deadline)
-            delay = max(0.0, next_event - time.monotonic())
-            try:
-                child.wait(timeout=min(delay, 0.05))
-            except subprocess.TimeoutExpired:
-                pass
-
-        # One final observation before closing the grant so short workloads that
-        # overlapped with foreign contention are captured while preserving the
-        # workload's known PID set.
-        _poll_contention()
+            time.sleep(min(max(0.0, next_event - time.monotonic()), 0.05))
+        # A command may exit while its children still own GPU state.
+        _finish_children(child.pid, started, known, process_group=not interactive)
+        poll_contention()
         returncode = child.wait()
-    finally:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-
-    ended_wall = time.time()
-    quality = tracker.quality
-    resolved_uuids = list(uuids) if uuids else tracker.observed_uuids
-    contested = (
-        tracker.contested_uuids
-        or list(resolved_uuids)
-        or [str(index) for index in sorted_ids]
-        if quality == "degraded"
-        else []
-    )
-    # Quarantine contested GPUs BEFORE releasing the grant via complete() so
-    # Engine.tick() cannot hand the contested GPU to a queued waiter in between.
-    if quality == "degraded" and contested:
-        with suppress(ServiceError):
-            call(
+        quality = tracker.quality
+        resolved_uuids = list(uuids) if uuids else tracker.observed_uuids
+        contested = (
+            (
+                tracker.contested_uuids
+                or list(resolved_uuids)
+                or [str(index) for index in sorted_ids]
+            )
+            if quality == "degraded"
+            else []
+        )
+        if contested:
+            _retry_rpc(
                 socket_path,
                 "report_contention",
+                10,
                 uuids=contested,
                 cooldown_s=cooldown_s,
                 reason="mid-run foreign contention",
             )
-
-    _report_exit(
-        socket_path,
-        grant,
-        quality=quality,
-        contention=tracker.wire_summary(),
-    )
-
-    attempt_record: AttemptReceipt = {
-        "attempt": attempt_number,
-        "grant": grant,
-        "gpu_ids": sorted_ids,
-        "gpu_uuids": resolved_uuids,
-        "started_at": _iso_timestamp(started_wall),
-        "ended_at": _iso_timestamp(ended_wall),
-        "exit_code": returncode,
-        "timed_out": timed_out,
-        "quality": quality,
-        "contested_uuids": contested,
-        "contention": tracker.receipt_summary(),
-    }
-    interrupted = received_signal is not None or returncode < 0
-    return attempt_record, interrupted
+        _report_exit(
+            socket_path, grant, quality=quality, contention=tracker.wire_summary()
+        )
+        settled = True
+        return {
+            "attempt": attempt_number,
+            "grant": grant,
+            "gpu_ids": sorted_ids,
+            "gpu_uuids": resolved_uuids,
+            "started_at": _iso_timestamp(started_wall),
+            "ended_at": _iso_timestamp(time.time()),
+            "exit_code": returncode,
+            "timed_out": timed_out,
+            "quality": quality,
+            "contested_uuids": contested,
+            "contention": tracker.receipt_summary(),
+        }, received_signal is not None or returncode < 0
+    finally:
+        try:
+            for signum, previous in prior_signals.items():
+                signal.signal(signum, previous)
+            if child is not None and child.returncode is None:
+                _finish_children(
+                    child.pid, started, known, process_group=not interactive
+                )
+                child.wait(timeout=5)
+        finally:
+            if not settled:
+                try:
+                    _retry_rpc(socket_path, "abort", 10, grant=grant)
+                except ServiceError as exc:
+                    print(f"Cannot abort workload grant: {exc}", file=sys.stderr)
 
 
 def run_workload(
@@ -708,9 +796,7 @@ def run_workload(
     effective_poll = (
         _CONTENTION_POLL if contention_poll_s is None else contention_poll_s
     )
-    effective_threshold = (
-        settings.memory_threshold if threshold is None else threshold
-    )
+    effective_threshold = settings.memory_threshold if threshold is None else threshold
 
     attempts: list[AttemptReceipt] = []
     current_grant = grant

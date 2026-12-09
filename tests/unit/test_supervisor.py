@@ -1,6 +1,8 @@
 """Exercise supervisor retries, non-interrupting contention tracking, and policies."""
 
 import json
+import os
+import signal
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,7 +11,7 @@ import pytest
 
 from canhazgpu import supervisor
 from canhazgpu.config import Settings
-from canhazgpu.service import ServiceError
+from canhazgpu.service import ServiceError, ServiceUnavailable
 
 
 def _dummy_settings(root: Path) -> Settings:
@@ -42,6 +44,194 @@ def test_exit_replays_after_service_shutdown(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(supervisor, "_RETRY", 0)
     supervisor._report_exit("/unused", "finished")
     assert attempts == ["finished", "finished"]
+
+
+def test_initial_heartbeat_failure_aborts_before_spawning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def invoke(_socket, operation, **_):
+        calls.append(operation)
+        return {"active": False}
+
+    monkeypatch.setattr(supervisor, "call", invoke)
+    monkeypatch.setattr(
+        supervisor.subprocess,
+        "Popen",
+        lambda *_, **__: pytest.fail("Spawned without a live grant"),
+    )
+    with pytest.raises(ServiceError, match="ended before execution"):
+        supervisor.run_workload(
+            _dummy_settings(tmp_path), "ended", [0], ("unused",), None
+        )
+    assert calls == ["heartbeat", "abort"]
+
+
+def test_process_group_is_only_inspected_before_leader_is_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    getpgid = os.getpgid
+    inspected = []
+
+    def inspect_unreaped(pid: int) -> int:
+        # A reaped leader permits PID/PGID reuse by an unrelated process.
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        inspected.append(pid)
+        return getpgid(pid)
+
+    monkeypatch.setattr(supervisor.os, "getpgid", inspect_unreaped)
+    monkeypatch.setattr(supervisor.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(supervisor.sys.stdout, "isatty", lambda: False)
+    monkeypatch.setattr(
+        supervisor, "call", lambda *_args, **_kwargs: {"active": True, "devices": []}
+    )
+    assert (
+        supervisor.run_workload(
+            _dummy_settings(tmp_path),
+            "grant",
+            [0],
+            (sys.executable, "-c", "pass"),
+            None,
+        )
+        == 0
+    )
+    assert inspected
+
+
+@pytest.mark.parametrize("termination", ["timeout", "sigterm", "failure"])
+def test_supervisor_cleans_forked_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, termination: str
+) -> None:
+    pids_file = tmp_path / "pids"
+    operations = []
+    signalled = False
+
+    def invoke(_socket, operation, **_):
+        nonlocal signalled
+        operations.append(operation)
+        if operation == "check_contention" and pids_file.exists() and not signalled:
+            signalled = True
+            if termination == "sigterm":
+                os.kill(os.getpid(), signal.SIGTERM)
+            elif termination == "failure":
+                raise RuntimeError("test observer failed")
+        return {"active": True, "devices": []}
+
+    monkeypatch.setattr(supervisor, "call", invoke)
+    monkeypatch.setattr(supervisor, "_GRACE_PERIOD", 0.05)
+    code = """import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child=os.fork()
+if child == 0:
+    time.sleep(60)
+    os._exit(0)
+Path(sys.argv[1]).write_text(str(os.getpid()) + " " + str(child))
+time.sleep(60)
+"""
+    try:
+        if termination == "failure":
+            with pytest.raises(RuntimeError, match="observer failed"):
+                supervisor.run_workload(
+                    _dummy_settings(tmp_path),
+                    "fork",
+                    [0],
+                    (sys.executable, "-c", code, str(pids_file)),
+                    None,
+                    contention_poll_s=0.01,
+                )
+            assert "abort" in operations
+        else:
+            assert (
+                supervisor.run_workload(
+                    _dummy_settings(tmp_path),
+                    "fork",
+                    [0],
+                    (sys.executable, "-c", code, str(pids_file)),
+                    0.2 if termination == "timeout" else None,
+                    contention_poll_s=0.01,
+                )
+                == -signal.SIGKILL
+            )
+        assert pids_file.exists()
+        assert all(
+            supervisor._start_ticks(int(pid)) is None
+            for pid in pids_file.read_text().split()
+        )
+    finally:
+        if pids_file.exists():
+            for pid in pids_file.read_text().split():
+                if supervisor._start_ticks(int(pid)) is not None:
+                    os.kill(int(pid), signal.SIGKILL)
+
+
+def test_permanent_rpc_errors_surface_and_transient_reports_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def invoke(*_, **__):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ServiceUnavailable("restart")
+        return {"active": True}
+
+    monkeypatch.setattr(supervisor, "call", invoke)
+    monkeypatch.setattr(supervisor, "_RETRY", 0)
+    supervisor._retry_rpc("unused", "report_contention", 1)
+    assert calls == 2
+
+    def permanent(*_, **__):
+        raise ServiceError("invalid grant")
+
+    monkeypatch.setattr(supervisor, "call", permanent)
+    with pytest.raises(ServiceError, match="invalid grant"):
+        supervisor._report_exit("unused", "grant")
+    with pytest.raises(ServiceError, match="invalid grant"):
+        supervisor.wait_for_idle("unused", wait_budget=1)
+
+
+def test_exhausted_alternate_gpus_preserve_completed_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def invoke(_socket, operation, **_):
+        if operation == "check_contention":
+            return {
+                "active": True,
+                "devices": [
+                    {
+                        "gpu_uuid": "fake:0",
+                        "foreign_pid_count": 1,
+                        "processes": [{"memory_mib": 1}],
+                    }
+                ],
+            }
+        return {"active": True}
+
+    def exhausted(*_):
+        raise ServiceError("Unsatisfiable GPU selection after exclusions and pins")
+
+    monkeypatch.setattr(supervisor, "call", invoke)
+    receipt = tmp_path / "receipt.json"
+    result = supervisor.run_workload(
+        _dummy_settings(tmp_path),
+        "initial",
+        [0],
+        (sys.executable, "-c", "pass"),
+        None,
+        uuids=["fake:0"],
+        on_contention="find_another_gpu",
+        max_retries=2,
+        acquire=exhausted,
+        receipt_path=str(receipt),
+    )
+    assert result == 0
+    evidence = json.loads(receipt.read_text())
+    assert evidence["quality"] == "degraded" and len(evidence["attempts"]) == 1
+    assert "Unsatisfiable" in evidence["retry_error"]
 
 
 def test_contention_tracker_classifies_clean_foreign_and_sanitized_evidence() -> None:
@@ -150,7 +340,9 @@ def test_mid_run_contention_never_interrupts_child_and_policy_ignore(
                         "memory_used_mib": 320,
                         "signal_mib": 0,
                         "utilization_pct": 92,
-                        "processes": [{"pid": 77777, "name": "ext", "user": "stranger"}],
+                        "processes": [
+                            {"pid": 77777, "name": "ext", "user": "stranger"}
+                        ],
                         "foreign_pids": [77777],
                         "foreign_pid_count": 1,
                     }
@@ -308,9 +500,7 @@ def test_post_run_policy_wait_and_retry_and_max_retries_bound(
             return {"ready": True, "idle_uuids": ["fake:0"], "idle_ids": [0]}
         return {"active": True}
 
-    next_grants = iter(
-        [("grant-2", [0], ["fake:0"]), ("grant-3", [0], ["fake:0"])]
-    )
+    next_grants = iter([("grant-2", [0], ["fake:0"]), ("grant-3", [0], ["fake:0"])])
 
     def fake_acquire(
         exclude_uuids: list[str], remaining_wait: float | None

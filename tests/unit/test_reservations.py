@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from canhazgpu import pools
+from canhazgpu import pools, reservations
 from canhazgpu.pools import PoolSignals
 from canhazgpu.providers import (
     GPUObservation,
@@ -49,6 +49,86 @@ def fake_pool(path: Path, clock: Clock, count: int = 3) -> Engine:
     engine = Engine(SQLiteStore(path), clock=clock, alive=lambda _: True)
     engine.dispatch("admin", {"gpus": count, "provider": "fake"}, ALICE)
     return engine
+
+
+def test_judge_yields_lower_priority_partial_allocations(tmp_path: Path) -> None:
+    engine = fake_pool(tmp_path / "state", Clock(), count=2)
+    claim(engine, "busy", BOB, ids=[1])
+    assert claim(engine, "agent-two", ALICE, count=2)["ids"] == [0]
+    assert claim(engine, "judge-two", ALICE, count=2, role="judge")["ids"] == [0]
+    assert engine.store.snapshot().leases[0].request_id == "judge-two"
+    engine.dispatch("release", {"ids": [1]}, BOB)
+    assert claim(engine, "judge-two", ALICE, count=2, role="judge")["ids"] == [0, 1]
+
+
+@pytest.mark.parametrize("hold", ["fence", "report_contention"])
+def test_quarantining_partial_allocation_releases_it(tmp_path: Path, hold: str) -> None:
+    engine = fake_pool(tmp_path / "state", Clock(), count=2)
+    claim(engine, "busy", BOB, ids=[1])
+    claim(engine, "two", ALICE, count=2)
+    reply = engine.dispatch(hold, {"gpu_uuid": "fake:0"}, ALICE)
+    assert 0 not in engine.store.snapshot().leases
+    if hold == "fence":
+        assert reply["lease_active"] is False
+
+
+@pytest.mark.parametrize("cap", [None, 2])
+def test_lower_priority_disjoint_claim_cannot_bypass_judge(
+    tmp_path: Path, cap: int | None
+) -> None:
+    engine = fake_pool(tmp_path / "state", Clock())
+    if cap is not None:
+        engine.dispatch("pool_set", {"max_gpus": cap}, ALICE)
+    claim(engine, "busy", BOB, ids=[1])
+    claim(engine, "judge", ALICE, ids=[1], role="judge")
+    assert claim(engine, "agent", BOB, ids=[2], nonblock=True)["state"] == "busy"
+    assert 2 not in engine.store.snapshot().leases
+
+
+def test_clean_count_waiter_fails_over_and_empty_exclusions_never_queue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pools, "CLEAN_VRAM_TIMEOUT_SECONDS", 0.01)
+    dirty = False
+
+    def probe(provider: str, count: int) -> dict[int, GPUObservation]:
+        devices = observe(provider, count)
+        if dirty:
+            devices[0] = replace(devices[0], memory=50)
+        return devices
+
+    engine = Engine(SQLiteStore(tmp_path / "state"), probe=probe, alive=lambda _: True)
+    engine.dispatch("admin", {"gpus": 2, "provider": "fake"}, ALICE)
+    claim(engine, "busy", BOB, count=2)
+    claim(engine, "clean", ALICE, count=1, clean_vram=True)
+    dirty = True
+    engine.dispatch("release", {}, BOB)
+    assert claim(engine, "clean", ALICE, count=1, clean_vram=True)["ids"] == [1]
+    with pytest.raises(ReservationError, match="Unsatisfiable"):
+        claim(engine, "empty", BOB, exclude_uuids=["fake:0", "fake:1"])
+    assert "empty" not in engine.store.snapshot().queue
+
+
+@pytest.mark.parametrize("ownership", ["unleased", "foreign", "partial"])
+def test_client_contention_requires_active_owned_lease(
+    tmp_path: Path, ownership: str
+) -> None:
+    engine = fake_pool(tmp_path / "state", Clock(), count=2)
+    if ownership == "foreign":
+        claim(engine, "other", ALICE, ids=[0])
+    elif ownership == "partial":
+        claim(engine, "busy", ALICE, ids=[1])
+        claim(engine, "partial", ALICE, count=2, role="judge")
+    before = engine.store.snapshot()
+    expected = "judge-leased" if ownership == "partial" else "active owned"
+    with pytest.raises(ReservationError, match=expected):
+        engine.dispatch(
+            "report_contention",
+            {"uuids": ["fake:0"], "cooldown_s": 9000},
+            BOB,
+            socket_scope="client",
+        )
+    assert engine.store.snapshot() == before
 
 
 def test_nvidia_evidence_and_threshold() -> None:
@@ -109,7 +189,12 @@ def test_immediate_claim_uses_history_and_force(tmp_path: Path) -> None:
         devices[2] = replace(devices[2], memory=1025)
         return devices
 
-    engine = Engine(SQLiteStore(tmp_path / "state.sqlite"), clock=clock, probe=probe)
+    engine = Engine(
+        SQLiteStore(tmp_path / "state.sqlite"),
+        clock=clock,
+        probe=probe,
+        alive=lambda _: True,
+    )
     engine.dispatch("admin", {"gpus": 3, "provider": "fake"}, ALICE)
     assert claim(engine, "old", ALICE, ids=[1])["ids"] == [1]
     clock.now += 1
@@ -211,6 +296,7 @@ def test_run_release_waits_for_verified_exit(tmp_path: Path) -> None:
     assert recovered.store.snapshot().leases[0].grant == run["grant"]
     live.clear()
     recovered.tick()
+    live.add(BOB)
     new = claim(recovered, "new", BOB, ids=[0], nonblock=True)
     assert new["state"] == "granted"
     assert recovered.dispatch("complete", {"grant": run["grant"]}, ALICE) == {
@@ -308,18 +394,39 @@ def test_nvidia_utilization_and_strict_vs_normal_idle_profiles(tmp_path: Path) -
     )
     engine.dispatch("admin", {"gpus": 3, "provider": "fake"}, ALICE)
     # Under normal profile, GPU 0 is excluded, GPU 1 (50 MiB) is allowed.
-    assert claim(engine, "norm-0", ALICE, ids=[0], idle_profile="normal", nonblock=True)["state"] == "busy"
-    assert claim(engine, "norm-1", ALICE, ids=[1], idle_profile="normal", nonblock=True)["ids"] == [1]
+    assert (
+        claim(engine, "norm-0", ALICE, ids=[0], idle_profile="normal", nonblock=True)[
+            "state"
+        ]
+        == "busy"
+    )
+    assert claim(
+        engine, "norm-1", ALICE, ids=[1], idle_profile="normal", nonblock=True
+    )["ids"] == [1]
     engine.dispatch("release", {"ids": [1]}, ALICE)
     # Under strict profile, both GPU 0 and GPU 1 (50 MiB > 4 MiB) are excluded; GPU 2 is granted.
-    assert claim(engine, "strict-0", ALICE, ids=[0], idle_profile="strict", nonblock=True)["state"] == "busy"
-    assert claim(engine, "strict-1", ALICE, ids=[1], idle_profile="strict", nonblock=True)["state"] == "busy"
-    assert claim(engine, "strict-any", ALICE, idle_profile="strict", nonblock=True)["ids"] == [2]
+    assert (
+        claim(engine, "strict-0", ALICE, ids=[0], idle_profile="strict", nonblock=True)[
+            "state"
+        ]
+        == "busy"
+    )
+    assert (
+        claim(engine, "strict-1", ALICE, ids=[1], idle_profile="strict", nonblock=True)[
+            "state"
+        ]
+        == "busy"
+    )
+    assert claim(engine, "strict-any", ALICE, idle_profile="strict", nonblock=True)[
+        "ids"
+    ] == [2]
 
 
 def test_eligible_excluded_noncontiguous_and_max_gpus_cap(tmp_path: Path) -> None:
     clock = Clock()
-    engine = Engine(SQLiteStore(tmp_path / "state.sqlite"), clock=clock, alive=lambda _: True)
+    engine = Engine(
+        SQLiteStore(tmp_path / "state.sqlite"), clock=clock, alive=lambda _: True
+    )
     engine.dispatch(
         "pool_create",
         {
@@ -365,7 +472,9 @@ def test_eligible_excluded_noncontiguous_and_max_gpus_cap(tmp_path: Path) -> Non
 
 def test_static_role_and_owner_pins_with_floating_overflow(tmp_path: Path) -> None:
     clock = Clock()
-    engine = Engine(SQLiteStore(tmp_path / "state.sqlite"), clock=clock, alive=lambda _: True)
+    engine = Engine(
+        SQLiteStore(tmp_path / "state.sqlite"), clock=clock, alive=lambda _: True
+    )
     engine.dispatch("pool_create", {"gpus": 6, "provider": "fake"}, ALICE)
     engine.dispatch("pool_start", {}, ALICE)
     engine.dispatch("pool_pin", {"gpu": 5, "role": "judge"}, ALICE)
@@ -373,26 +482,42 @@ def test_static_role_and_owner_pins_with_floating_overflow(tmp_path: Path) -> No
 
     # Agent explicitly requesting judge-pinned GPU 5 is rejected.
     with pytest.raises(ReservationError, match="pinned"):
-        claim(engine, "agent-explicit-5", ALICE, ids=[5], role="agent", label="agent-t02")
+        claim(
+            engine, "agent-explicit-5", ALICE, ids=[5], role="agent", label="agent-t02"
+        )
 
     # agent-t02 cannot get GPU 1 (owner-pinned) or GPU 5 (judge-pinned); gets floating GPUs.
     t02_ids: list[int] = []
     for idx in range(4):
         res = claim(
-            engine, f"t02-{idx}", BOB, count=1, role="agent", label="agent-t02", nonblock=True
+            engine,
+            f"t02-{idx}",
+            BOB,
+            count=1,
+            role="agent",
+            label="agent-t02",
+            nonblock=True,
         )
         assert res["state"] == "granted"
         t02_ids.extend(res["ids"])
     assert sorted(t02_ids) == [0, 2, 3, 4]
     assert (
-        claim(engine, "t02-5th", BOB, count=1, role="agent", label="agent-t02", nonblock=True)[
-            "state"
-        ]
+        claim(
+            engine,
+            "t02-5th",
+            BOB,
+            count=1,
+            role="agent",
+            label="agent-t02",
+            nonblock=True,
+        )["state"]
         == "busy"
     )
 
     # agent-t01 CAN claim owner-pinned GPU 1!
-    t01 = claim(engine, "t01-1", BOB, count=1, role="agent", label="agent-t01", nonblock=True)
+    t01 = claim(
+        engine, "t01-1", BOB, count=1, role="agent", label="agent-t01", nonblock=True
+    )
     assert t01["ids"] == [1]
 
     # Judge prefers GPU 5 first, then can overflow onto a freed floating GPU.
@@ -406,7 +531,13 @@ def test_static_role_and_owner_pins_with_floating_overflow(tmp_path: Path) -> No
     engine.dispatch("release", {"ids": [1]}, BOB)
     engine.dispatch("pool_unpin", {"gpu": "fake:1"}, ALICE)
     t02_after = claim(
-        engine, "t02-after-unpin", BOB, count=1, role="agent", label="agent-t02", nonblock=True
+        engine,
+        "t02-after-unpin",
+        BOB,
+        count=1,
+        role="agent",
+        label="agent-t02",
+        nonblock=True,
     )
     assert t02_after["ids"] == [1]
 
@@ -488,6 +619,8 @@ def test_exclude_uuids_report_contention_wait_idle_and_degraded_history(
     assert report["history"][0]["max_foreign_pids"] == 1
     assert report["history"][0]["contention_count"] == 1
 
+    # Report contention requires an active owned lease.
+    claim(engine, "report-owner", ALICE, ids=[0])
     # Report contention quarantines GPU 0 into EXTERNAL_BUSY cooldown.
     quarantine = engine.dispatch(
         "report_contention",
@@ -498,6 +631,7 @@ def test_exclude_uuids_report_contention_wait_idle_and_degraded_history(
     assert quarantine["marked"] == ["fake:0"]
     assert engine.store.snapshot().device_states["fake:0"].status == "EXTERNAL_BUSY"
 
+    engine.dispatch("release", {"ids": [0]}, ALICE)
     # wait_idle: specific GPU 0 is NOT ready, but any_eligible sees GPU 1 ready!
     assert not engine.dispatch(
         "wait_idle", {"uuids": ["fake:0"], "any_eligible": False}, ALICE
@@ -544,8 +678,15 @@ def test_fence_unfence_and_client_socket_privilege_boundaries(tmp_path: Path) ->
     statuses = engine.dispatch("status", {}, ALICE)
     assert statuses[0]["status"] == "FENCED"
     assert statuses[0]["fence_reason"] == "uncertain cleanup"
-    assert claim(engine, "force-fenced", ALICE, ids=[0], force=True, nonblock=True)["state"] == "busy"
-    assert claim(engine, "judge-any", ALICE, count=1, role="judge", nonblock=True)["ids"] == [1]
+    assert (
+        claim(engine, "force-fenced", ALICE, ids=[0], force=True, nonblock=True)[
+            "state"
+        ]
+        == "busy"
+    )
+    assert claim(engine, "judge-any", ALICE, count=1, role="judge", nonblock=True)[
+        "ids"
+    ] == [1]
 
     # report_contention does NOT downgrade FENCED to EXTERNAL_BUSY.
     rc = engine.dispatch("report_contention", {"uuids": ["fake:0"]}, ALICE)
@@ -583,19 +724,20 @@ def test_fence_unfence_and_client_socket_privilege_boundaries(tmp_path: Path) ->
     )
     assert agent_grant["state"] == "granted"
     assert agent_grant["ids"] == [0]
-    assert (
-        engine.dispatch("release", {"ids": [0]}, BOB, socket_scope="client")["ids"]
-        == [0]
-    )
+    assert engine.dispatch("release", {"ids": [0]}, BOB, socket_scope="client")[
+        "ids"
+    ] == [0]
 
     # Admin socket can release the judge lease cleanly.
-    assert (
-        engine.dispatch("release", {"ids": [1]}, ALICE, socket_scope="admin")["ids"]
-        == [1]
-    )
+    assert engine.dispatch("release", {"ids": [1]}, ALICE, socket_scope="admin")[
+        "ids"
+    ] == [1]
 
 
-def test_check_contention_reports_foreign_pids(tmp_path: Path) -> None:
+def test_check_contention_reports_foreign_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reservations, "_host_processes", lambda _: {123: 7})
     clean = [True]
 
     def dynamic_probe(provider: str, count: int) -> dict[int, GPUObservation]:
@@ -629,8 +771,44 @@ def test_check_contention_reports_foreign_pids(tmp_path: Path) -> None:
     )
     assert check["active"] is True
     assert check["devices"][0]["gpu_uuid"] == "fake:0"
-    assert check["devices"][0]["foreign_pids"] == [8888]
+    assert "foreign_pids" not in check["devices"][0]
+    assert all(
+        not {"pid", "name", "user"} & row.keys()
+        for row in check["devices"][0]["processes"]
+    )
     assert check["devices"][0]["foreign_pid_count"] == 1
+
+
+@pytest.mark.parametrize("same_namespace", [True, False])
+def test_contention_ignores_forged_pids_and_retains_verified_short_lived_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, same_namespace: bool
+) -> None:
+    engine = fake_pool(tmp_path / "state", Clock())
+    run = claim(engine, "owned", ALICE, kind="run", ids=[0])
+    views = iter([{123: 7, 444: 1}, {}, {}, {}, {}, {}])
+    monkeypatch.setattr(reservations, "_host_processes", lambda _: next(views))
+    monkeypatch.setattr(reservations, "_same_pid_namespace", lambda _: same_namespace)
+    monkeypatch.setattr(
+        reservations, "_same_process", lambda pid, start: pid == 444 and start == 1
+    )
+    devices = {
+        0: replace(
+            observe("fake", 1)[0],
+            processes=(
+                GPUProcess(444, "helper", "alice"),
+                GPUProcess(555, "external", "bob"),
+            ),
+        )
+    }
+    monkeypatch.setattr(engine, "_read_devices", lambda _, **__: (devices, ""))
+    params = {"grant": run["grant"], "known_pids": [444, 555]}
+    first = engine.dispatch("check_contention", params, ALICE)
+    assert first["devices"][0]["foreign_pids"] == [555]
+    reparented = engine.dispatch("check_contention", params, ALICE)
+    assert reparented["devices"][0]["foreign_pids"] == [555]
+    monkeypatch.setattr(reservations, "_same_process", lambda *_: False)
+    reused = engine.dispatch("check_contention", params, ALICE)
+    assert reused["devices"][0]["foreign_pids"] == [444, 555]
 
 
 def test_queued_clean_vram_dirty_vram_returns_waiting_and_unblocks_unrelated_caller(
@@ -686,10 +864,10 @@ def test_queued_clean_vram_dirty_vram_returns_waiting_and_unblocks_unrelated_cal
     )
     assert polled["state"] == "waiting"
 
-    # An unrelated caller claiming another clean GPU must succeed cleanly!
+    # A lower-priority caller cannot bypass the waiting judge.
     bob_new = claim(engine, "bob-gpu1", BOB, count=1, nonblock=True)
-    assert bob_new["state"] == "granted"
-    assert bob_new["ids"] == [1]
+    assert bob_new["state"] == "busy"
+    assert 1 not in engine.store.snapshot().leases
 
     # Once GPU 0 drains to 0 MiB, polling grants the queued judge cleanly.
     dirty_gpu0[0] = False
@@ -926,7 +1104,9 @@ def test_status_reports_external_busy_not_error_on_legacy_signaled_pool(
     signals.reconcile()
 
     # Contention report yields GPU 0's signal on a legacy standby_gpus=None pool.
-    engine.dispatch("report_contention", {"uuids": ["fake:0"], "cooldown_s": 30.0}, ALICE)
+    engine.dispatch(
+        "report_contention", {"uuids": ["fake:0"], "cooldown_s": 30.0}, ALICE
+    )
     assert manager.actual("fake", "fake:0") == 0
     statuses = engine.dispatch("status", {}, ALICE)
     assert statuses[0]["status"] == "UNRESERVED"

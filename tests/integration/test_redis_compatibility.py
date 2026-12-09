@@ -18,9 +18,11 @@ import pytest
 redis = pytest.importorskip("redis")
 
 from canhazgpu.config import Settings
+from canhazgpu.providers import observe
 from canhazgpu.redis_store import RedisStore, RedisStoreError
+from canhazgpu.reservations import Engine
 from canhazgpu.service import ServiceError, call, restart, start, status, stop
-from canhazgpu.state import DeviceFence, DeviceStateRecord, SignalObservation
+from canhazgpu.state import DeviceFence, DeviceStateRecord, Peer, SignalObservation
 
 
 @pytest.fixture
@@ -125,6 +127,66 @@ def test_missing_redis_endpoint_reports_selected_address() -> None:
         port = closed_port.getsockname()[1]
         with pytest.raises(RedisStoreError, match=rf"127\.0\.0\.1:{port}/3"):
             RedisStore("127.0.0.1", port, 3)
+
+
+def test_noncontiguous_gpu_leases_and_release_survive_redis_reload(
+    redis_endpoint: tuple[int, redis.Redis],
+) -> None:
+    port, client = redis_endpoint
+    store = RedisStore("127.0.0.1", port, 0)
+    engine = Engine(store, probe=lambda *_: observe("fake", 8), alive=lambda _: True)
+    owner = Peer(os.getuid(), os.getpid(), 42, "boot", "operator")
+    engine.dispatch("pool_create", {"provider": "fake", "eligible_gpus": [5, 7]}, owner)
+    engine.dispatch("pool_start", {}, owner)
+    reply = engine.dispatch(
+        "claim",
+        {
+            "request_id": "noncontiguous",
+            "ids": [5],
+            "kind": "run",
+            "role": "judge",
+            "idle_profile": "strict",
+            "clean_vram": True,
+        },
+        owner,
+    )
+    assert reply["ids"] == [5]
+    assert store.snapshot().leases[5].device == "fake:5"
+    identity = {
+        "grant": reply["grant"],
+        "gpu_uuid": "fake:5",
+        "pid": owner.pid,
+        "start_ticks": owner.start,
+        "boot_id": owner.boot,
+    }
+    assert engine.dispatch("verify_grant", identity, owner) == {"verified": True}
+    assert engine.dispatch("fence", {"gpu_uuid": "fake:5"}, owner)["lease_active"]
+    assert 5 in store.snapshot().leases
+    engine.dispatch("abort", {"grant": reply["grant"]}, owner)
+    restored = RedisStore("127.0.0.1", port, 0).snapshot()
+    assert 5 not in restored.leases and 5 in restored.last_released
+    assert client.exists("canhazgpu:gpu:5", "canhazgpu:last_released:5") == 2
+
+
+def test_snapshot_retries_a_concurrent_redis_generation_change(
+    redis_endpoint: tuple[int, redis.Redis], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    port, client = redis_endpoint
+    store = RedisStore("127.0.0.1", port, 0)
+    original = store._load
+    calls = 0
+
+    def raced_load(reader):
+        nonlocal calls
+        calls += 1
+        result = original(reader)
+        if calls == 1:
+            client.incr("canhazgpu:py:generation")
+        return result
+
+    monkeypatch.setattr(store, "_load", raced_load)
+    assert store.snapshot().pool is None
+    assert calls == 2
 
 
 def test_pool_policy_round_trip_and_delete(

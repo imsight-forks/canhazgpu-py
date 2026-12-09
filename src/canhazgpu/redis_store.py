@@ -6,15 +6,17 @@ import copy
 import hashlib
 import json
 import pwd
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime
+from threading import RLock
 from typing import Any, cast
 
 from redis import Redis
 from redis.client import Pipeline
-from redis.exceptions import RedisError
+from redis.exceptions import RedisError, WatchError
 
 from .state import (
     History,
@@ -34,6 +36,7 @@ _PREFIX = "canhazgpu:"
 _COUNT = _PREFIX + "gpu_count"
 _PROVIDER = _PREFIX + "provider"
 _GPU = _PREFIX + "gpu:"
+_RELEASED = _PREFIX + "last_released:"
 _QUEUE = _PREFIX + "queue"
 _ENTRY = _PREFIX + "queue:entry:"
 _HISTORY = _PREFIX + "usage_history_sorted"
@@ -174,6 +177,7 @@ class RedisStore:
     """Read the Go schema and publish allocation changes in Redis transactions."""
 
     def __init__(self, host: str, port: int, database: int) -> None:
+        self._transaction_lock = RLock()
         self.endpoint = f"{host}:{port}/{database}"
         self.client = Redis(
             host=host,
@@ -219,9 +223,16 @@ class RedisStore:
                                 uuid: _decode_device_state(record)
                                 for uuid, record in saved_states["records"].items()
                             }
-            if state.pool.count > 0:
-                keys = [f"{_GPU}{index}" for index in range(state.pool.count)]
-                for index, raw in enumerate(cast(list[str | None], reader.mget(keys))):
+            keys = sorted(
+                key
+                for key in reader.scan_iter(match=_GPU + "*")
+                if key.removeprefix(_GPU).isdecimal()
+            )
+            if keys:
+                for key, raw in zip(
+                    keys, cast(list[str | None], reader.mget(keys)), strict=True
+                ):
+                    index = int(key.removeprefix(_GPU))
                     if raw is None:
                         continue
                     lease = _lease(index, raw)
@@ -230,6 +241,21 @@ class RedisStore:
                     released = _stamp(json.loads(raw).get("last_released"))
                     if released:
                         state.last_released[index] = released
+            for key in reader.scan_iter(match=_RELEASED + "*"):
+                if not key.removeprefix(_RELEASED).isdecimal():
+                    continue
+                raw = cast(str | None, reader.get(key))
+                if raw is None:
+                    continue
+                try:
+                    value = json.loads(raw)
+                except ValueError:
+                    value = raw
+                if isinstance(value, dict):
+                    value = value.get("last_released")
+                released = _stamp(value)
+                if released:
+                    state.last_released[int(key.removeprefix(_RELEASED))] = released
         for key in cast(list[str], reader.zrange(_QUEUE, 0, -1)):
             raw = cast(str | None, reader.get(_ENTRY + key))
             if raw is None:
@@ -311,17 +337,20 @@ class RedisStore:
                 continue
             if new is not None:
                 writer.set(f"{_GPU}{index}", _encode_lease(new))
-            elif (
-                released is not None
-                and after.pool is not None
-                and index < after.pool.count
-            ):
+            elif released is not None and after.pool is not None:
                 writer.set(
                     f"{_GPU}{index}",
                     json.dumps({"last_released": _wire_time(released)}),
                 )
             else:
                 writer.delete(f"{_GPU}{index}")
+            if released is not None and after.pool is not None:
+                writer.set(
+                    f"{_RELEASED}{index}",
+                    json.dumps({"last_released": _wire_time(released)}),
+                )
+            else:
+                writer.delete(f"{_RELEASED}{index}")
         for key in before.queue.keys() - after.queue.keys():
             writer.zrem(_QUEUE, key)
             writer.delete(_ENTRY + key)
@@ -358,7 +387,7 @@ class RedisStore:
     def transaction(self) -> Iterator[State]:
         """Yield a mutable view and publish its changes with a generation check."""
         try:
-            with self.client.pipeline() as pipeline:
+            with self._transaction_lock, self.client.pipeline() as pipeline:
                 pipeline.watch(_GENERATION)
                 previous, legacy = self._load(pipeline)
                 state = copy.deepcopy(previous)
@@ -378,6 +407,18 @@ class RedisStore:
 
     def snapshot(self) -> State:
         """Read a snapshot consistent with the allocator generation."""
+        for attempt in range(5):
+            try:
+                return self._snapshot()
+            except WatchError:
+                if attempt == 4:
+                    raise RedisStoreError(
+                        f"Concurrent Redis updates prevented a consistent snapshot at {self.endpoint}"
+                    ) from None
+                time.sleep(0.01 * (attempt + 1))
+        raise AssertionError("Snapshot retry budget exhausted")
+
+    def _snapshot(self) -> State:
         try:
             with self.client.pipeline() as pipeline:
                 pipeline.watch(_GENERATION)
@@ -386,6 +427,8 @@ class RedisStore:
                 pipeline.get(_GENERATION)
                 pipeline.execute()
                 return state
+        except WatchError:
+            raise
         except (RedisError, TypeError, ValueError, KeyError) as exc:
             raise RedisStoreError(
                 f"Cannot read Redis at {self.endpoint}: {exc}"

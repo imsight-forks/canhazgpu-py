@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -32,6 +32,8 @@ DEFAULT_SOCKET = "/run/canhazgpu/control.sock"
 _PROTOCOL = 1
 _FRAME_LIMIT = 16 * 1024 * 1024
 _STARTUP_TIMEOUT = 20.0
+_HANDLER_LIMIT = 32
+_DRAIN_TIMEOUT_S = 5.0
 
 
 class ServiceError(RuntimeError):
@@ -266,13 +268,28 @@ def restart(
             time.sleep(0.1)
 
 
-def _prepare_endpoint(endpoint: Path) -> None:
+def _prepare_endpoint(endpoint: Path, group: str | None = None) -> None:
+    missing = []
+    parent_path = endpoint.parent
+    while not parent_path.exists():
+        missing.append(parent_path)
+        parent_path = parent_path.parent
     endpoint.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
     parent = endpoint.parent.stat()
     if parent.st_uid not in {0, os.geteuid()} or parent.st_mode & 0o022:
         raise ServiceError(
             f"Socket directory must be protected from other writers: {endpoint.parent}"
         )
+    if group is not None:
+        gid = int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid
+        directories = missing or (
+            [endpoint.parent]
+            if parent.st_uid == os.geteuid() and not parent.st_mode & 0o010
+            else []
+        )
+        for directory in directories:
+            os.chown(directory, -1, gid)
+            directory.chmod(0o750)
     try:
         info = endpoint.lstat()
     except FileNotFoundError:
@@ -302,6 +319,64 @@ def _apply_socket_permissions(endpoint: Path, group: str | None) -> None:
         gid = int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid
         os.chown(endpoint, -1, gid)
     endpoint.chmod(0o660 if group is not None else 0o600)
+
+
+def _peer_scope(socket_scope: SocketScope, uid: int, owner_uid: int) -> SocketScope:
+    return (
+        "client" if socket_scope == "client" or uid not in {0, owner_uid} else "admin"
+    )
+
+
+class _BoundedUnixServer(socketserver.ThreadingUnixStreamServer):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._slots = threading.BoundedSemaphore(_HANDLER_LIMIT)
+        self._clients: set[socket.socket] = set()
+        self._clients_changed = threading.Condition()
+        super().__init__(*args, **kwargs)
+
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        if not isinstance(request, socket.socket):
+            raise TypeError("Stream socket expected")
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        with self._clients_changed:
+            self._clients.add(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._finished(request)
+            raise
+
+    def _finished(self, request: socket.socket) -> None:
+        with self._clients_changed:
+            self._clients.discard(request)
+            self._slots.release()
+            self._clients_changed.notify_all()
+
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any
+    ) -> None:
+        if not isinstance(request, socket.socket):
+            raise TypeError("Stream socket expected")
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._finished(request)
+
+    def drain(self) -> None:
+        deadline = time.monotonic() + _DRAIN_TIMEOUT_S
+        with self._clients_changed:
+            while self._clients and (remaining := deadline - time.monotonic()) > 0:
+                self._clients_changed.wait(remaining)
+            for connection in self._clients:
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        self.server_close()
 
 
 def _serve(
@@ -355,6 +430,7 @@ def _serve(
             instance=instance,
             publish_lock=dispatch_lock,
             memory_threshold=settings.memory_threshold,
+            observation_ttl_s=0.25,
         )
         engine = Engine(store, settings.memory_threshold, signals=signals)
         engine.tick()
@@ -363,7 +439,9 @@ def _serve(
             last_error = None
             while not stopping.is_set():
                 try:
-                    signals.reconcile(stopping.is_set)
+                    engine.tick()
+                    if not stopping.is_set():
+                        signals.reconcile(stopping.is_set)
                 except (RuntimeError, OSError, sqlite3.Error) as exc:
                     if str(exc) != last_error:
                         last_error = str(exc)
@@ -381,7 +459,10 @@ def _serve(
                 """Read a bounded request with kernel-supplied caller credentials."""
 
                 def handle(self) -> None:
-                    self.connection.settimeout(6)
+                    self.connection.settimeout(2)
+                    method = ""
+                    params: dict[str, Any] = {}
+                    peer: Peer | None = None
                     try:
                         line = self.rfile.readline(_FRAME_LIMIT + 1)
                         if not line:
@@ -394,6 +475,7 @@ def _serve(
                                 socket.SOL_SOCKET, socket.SO_PEERCRED, 12
                             ),
                         )
+                        peer_scope = _peer_scope(socket_scope, uid, owner_uid)
                         envelope = json.loads(line)
                         method, params = envelope["operation"], envelope["params"]
                         if (
@@ -402,78 +484,85 @@ def _serve(
                             or not isinstance(params, dict)
                         ):
                             raise ServiceError("Invalid request or protocol version")
-                        lock = (
-                            nullcontext()
-                            if method in {"health", "pool_status"}
-                            else dispatch_lock
-                        )
-                        with lock:
-                            if method == "health":
-                                result: Any = {
-                                    "running": True,
-                                    "initialized": store.snapshot().pool is not None,
-                                    "socket": settings.socket,
-                                    "client_socket": settings.client_socket,
-                                    "socket_scope": socket_scope,
-                                    "backend": settings.backend,
-                                    "redis_host": settings.redis_host,
-                                    "redis_port": settings.redis_port,
-                                    "redis_db": settings.redis_db,
-                                    "instance": instance,
-                                }
-                            elif method == "stop":
-                                if (
-                                    socket_scope != "admin"
-                                    or uid not in {0, owner_uid}
-                                    or params.get("instance") != instance
-                                ):
-                                    raise ServiceError(
-                                        "Operator authorization and matching instance required"
-                                    )
-                                engine.shutdown()
-                                stopping.set()
-                                result = {"stopping": True}
-                            elif stopping.is_set():
-                                raise ServiceError("Service is stopping")
-                            else:
-                                operator_operation = method in {
-                                    "admin",
-                                    "pool_create",
-                                    "pool_start",
-                                    "pool_set",
-                                    "pool_stop",
-                                    "pool_delete",
-                                    "pool_pin",
-                                    "pool_unpin",
-                                    "fence",
-                                    "unfence",
-                                    "verify_grant",
-                                }
-                                if (
-                                    socket_scope == "admin"
-                                    and operator_operation
-                                    and uid not in {0, owner_uid}
-                                ):
-                                    raise ServiceError(
-                                        f"Operator authorization required for {method}"
-                                    )
-                                process_start = proc_start(pid)
-                                if process_start is None:
-                                    raise ServiceError(
-                                        "Cannot establish caller process identity"
-                                    )
-                                try:
-                                    user = pwd.getpwuid(uid).pw_name
-                                except KeyError:
-                                    user = str(uid)
-                                if method == "acquire":
-                                    method = "claim"
-                                result = engine.dispatch(
-                                    method,
-                                    params,
-                                    Peer(uid, pid, process_start, boot, user),
-                                    socket_scope=socket_scope,
+                        if method == "health":
+                            result: Any = {
+                                "running": True,
+                                "initialized": store.snapshot().pool is not None,
+                                "socket": settings.socket,
+                                "client_socket": settings.client_socket,
+                                "socket_scope": peer_scope,
+                                "backend": settings.backend,
+                                "redis_host": settings.redis_host,
+                                "redis_port": settings.redis_port,
+                                "redis_db": settings.redis_db,
+                                "instance": instance,
+                            }
+                        elif method == "stop":
+                            if (
+                                peer_scope != "admin"
+                                or uid not in {0, owner_uid}
+                                or params.get("instance") != instance
+                            ):
+                                raise ServiceError(
+                                    "Operator authorization and matching instance required"
                                 )
+                            engine.shutdown()
+                            stopping.set()
+                            result = {"stopping": True}
+                        elif stopping.is_set():
+                            raise ServiceError("Service is stopping")
+                        else:
+                            operator_operation = method in {
+                                "admin",
+                                "pool_create",
+                                "pool_start",
+                                "pool_set",
+                                "pool_stop",
+                                "pool_delete",
+                                "pool_pin",
+                                "pool_unpin",
+                                "fence",
+                                "unfence",
+                                "verify_grant",
+                            }
+                            if (
+                                peer_scope == "admin"
+                                and operator_operation
+                                and uid not in {0, owner_uid}
+                            ):
+                                raise ServiceError(
+                                    f"Operator authorization required for {method}"
+                                )
+                            process_start = proc_start(pid)
+                            if process_start is None:
+                                raise ServiceError(
+                                    "Cannot establish caller process identity"
+                                )
+                            try:
+                                user = pwd.getpwuid(uid).pw_name
+                            except KeyError:
+                                user = str(uid)
+                            if method == "acquire":
+                                method = "claim"
+                            peer = Peer(uid, pid, process_start, boot, user)
+                            result = engine.dispatch(
+                                method,
+                                params,
+                                peer,
+                                socket_scope=peer_scope,
+                            )
+                            if method == "claim" and stopping.is_set():
+                                engine.dispatch(
+                                    "cancel",
+                                    {"request_id": params.get("request_id")},
+                                    peer,
+                                )
+                                result = {
+                                    "state": "stopping",
+                                    "ids": [],
+                                    "uuids": [],
+                                    "grant": "",
+                                }
                         reply = {"version": _PROTOCOL, "ok": True, "result": result}
                     except (
                         RuntimeError,
@@ -489,20 +578,34 @@ def _serve(
                             json.dumps(reply, allow_nan=False).encode() + b"\n"
                         )
                     except OSError:
-                        pass
+                        if method == "claim" and peer is not None:
+                            try:
+                                engine.dispatch(
+                                    "cancel",
+                                    {"request_id": params.get("request_id")},
+                                    peer,
+                                )
+                            except (RuntimeError, OSError) as exc:
+                                print(
+                                    f"Unacknowledged claim cleanup failed: {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
 
             return Handler
 
-        _prepare_endpoint(endpoint)
+        admin_group = None if client_endpoint is not None else settings.group
+        _prepare_endpoint(endpoint, admin_group)
         if client_endpoint is not None:
-            _prepare_endpoint(client_endpoint)
+            _prepare_endpoint(client_endpoint, settings.client_group or settings.group)
 
         bound_sockets: list[tuple[Path, int]] = []
         maintenance: threading.Thread | None = None
+        servers: list[_BoundedUnixServer] = []
         with ExitStack() as stack:
             try:
                 admin_server = stack.enter_context(
-                    socketserver.ThreadingUnixStreamServer(
+                    _BoundedUnixServer(
                         str(endpoint), _make_handler("admin"), bind_and_activate=False
                     )
                 )
@@ -513,10 +616,10 @@ def _serve(
                 admin_group = None if client_endpoint is not None else settings.group
                 _apply_socket_permissions(endpoint, admin_group)
 
-                servers: list[socketserver.ThreadingUnixStreamServer] = [admin_server]
+                servers = [admin_server]
                 if client_endpoint is not None:
                     client_server = stack.enter_context(
-                        socketserver.ThreadingUnixStreamServer(
+                        _BoundedUnixServer(
                             str(client_endpoint),
                             _make_handler("client"),
                             bind_and_activate=False,
@@ -556,7 +659,6 @@ def _serve(
                         f"canhazgpu-py service listening on {endpoints_desc}",
                         flush=True,
                     )
-                last_tick_error = None
                 with selectors.DefaultSelector() as selector:
                     for server in servers:
                         selector.register(server, selectors.EVENT_READ)
@@ -566,25 +668,13 @@ def _serve(
                                 socketserver.ThreadingUnixStreamServer, key.fileobj
                             )
                             ready_server.handle_request()
-                        if not stopping.is_set():
-                            with dispatch_lock:
-                                try:
-                                    engine.tick()
-                                except (RuntimeError, OSError, sqlite3.Error) as exc:
-                                    if str(exc) != last_tick_error:
-                                        last_tick_error = str(exc)
-                                        print(
-                                            last_tick_error,
-                                            file=sys.stderr,
-                                            flush=True,
-                                        )
-                                else:
-                                    last_tick_error = None
                 with dispatch_lock:
                     engine.shutdown()
             finally:
                 try:
                     stopping.set()
+                    for server in servers:
+                        server.drain()
                     if maintenance is not None:
                         maintenance.join()
                     signals.close()

@@ -25,7 +25,7 @@ canhazgpu-py service start \
   --db-path "$canhazgpu_state/state.sqlite3"
 ```
 
-Callers connected over `--client-socket` are capped to `agent` and `low` roles (maximum priority `50`) and are rejected if they request `role=judge`, attempt to release or manage a `judge` lease, mutate pool configuration or pins, invoke `fence` or `unfence`, or stop the service.
+Callers connected over `--client-socket` are capped to `agent` and `low` roles (maximum priority `50`) and are rejected if they request `role=judge`, attempt to release or manage a `judge` lease, mutate pool configuration or pins, invoke `fence` or `unfence`, or stop the service. The same restrictions apply to non-operator accounts using a single socket shared through `--group`. Client contention reports require an active owned agent or low-priority lease, and client responses omit host process identifiers, names, and users.
 
 ## Flexible membership, standby signals, pins, and fencing
 

@@ -399,14 +399,14 @@ def _wire_pool_value(value: Any) -> Any:
     return value
 
 
-def _pool_command(
-    ctx: click.Context, gpu_arg: str | None = None, **_: Any
-) -> None:
+def _pool_command(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
     operation = ctx.info_name
     assert operation is not None
     resolved = _resolve(ctx, f"pool.{operation}")
     raw_params = resolved.params.copy()
     json_output = raw_params.pop("json_output", False)
+    if gpu_arg is not None and "gpu" in resolved.supplied:
+        raise click.UsageError("Use either a positional GPU or --gpu")
 
     if operation == "create":
         gpus = raw_params["gpus"]
@@ -497,6 +497,8 @@ for _operation, _description in (
 def _fence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
     """Fence a GPU UUID or index to block allocations and standby signaling."""
     resolved = _resolve(ctx, "fence")
+    if gpu_arg is not None and "gpu" in resolved.supplied:
+        raise click.UsageError("Use either a positional GPU or --gpu")
     target = gpu_arg or resolved.params["gpu"]
     if not target:
         raise click.UsageError("Specify a GPU UUID or index to fence")
@@ -522,6 +524,8 @@ def _fence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
 def _unfence(ctx: click.Context, gpu_arg: str | None = None, **_: Any) -> None:
     """Remove one owner's fence on a GPU UUID or index."""
     resolved = _resolve(ctx, "unfence")
+    if gpu_arg is not None and "gpu" in resolved.supplied:
+        raise click.UsageError("Use either a positional GPU or --gpu")
     target = gpu_arg or resolved.params["gpu"]
     if not target:
         raise click.UsageError("Specify a GPU UUID or index to unfence")

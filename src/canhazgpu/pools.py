@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
-from threading import Lock
+from threading import Lock, RLock
 from typing import NotRequired, TypedDict
 from uuid import uuid4
 
@@ -39,7 +39,7 @@ CLEAN_VRAM_POLL_SECONDS = 0.05
 class PoolDeviceStatus(TypedDict):
     """Readiness and last observed service-owned allocation for one member."""
 
-    gpu_id: int
+    gpu_id: int | None
     uuid: str | None
     actual_signal_bytes: int | None
     ready: bool
@@ -99,13 +99,13 @@ def _with_signal(
 
 
 def _lease_for_device(
-    state: State, index: int, identity: str | None
+    state: State, index: int | None, identity: str | None
 ) -> Lease | None:
     if identity:
         for lease in state.leases.values():
             if lease.device == identity:
                 return lease
-    return state.leases.get(index)
+    return state.leases.get(index) if index is not None else None
 
 
 def reconcile_external_busy_state(
@@ -184,6 +184,7 @@ class PoolSignals:
         clock: Callable[[], float] = time.time,
         memory_threshold: int = 1024,
         cooldown_s: float = DEFAULT_COOLDOWN_SECONDS,
+        observation_ttl_s: float = 0.0,
     ) -> None:
         self.store = store
         self.instance = instance or uuid4().hex
@@ -194,6 +195,9 @@ class PoolSignals:
         self._memory_threshold = memory_threshold
         self._cooldown_s = cooldown_s
         self._lock = Lock()
+        self._probe_lock = RLock()
+        self._observation_ttl_s = observation_ttl_s
+        self._observation: tuple[Pool, float, dict[int, GPUObservation]] | None = None
         self._epochs: dict[tuple[str, str], int] = {}
         self._working: dict[tuple[str, str], int] = {}
         self._paused: dict[tuple[str, str], int] = {}
@@ -215,6 +219,16 @@ class PoolSignals:
     def actual_bytes(self, provider: str, identity: str) -> int:
         """Return currently held daemon VRAM bytes for one physical GPU."""
         return self._manager.actual(provider, identity)
+
+    def invalidate(self, provider: str, identity: str) -> None:
+        """Invalidate pending signal growth when ownership changes.
+
+        Parameters
+        ----------
+        provider, identity
+            Provider and physical device UUID entering a lease or hold.
+        """
+        self._manager.invalidate(provider, identity)
 
     def _current(self, state: State, index: int) -> SignalObservation | None:
         row = state.signals.get(index)
@@ -317,7 +331,9 @@ class PoolSignals:
             return None
         return "GPU signal is not ready for the current pool policy"
 
-    def _status_members(self, state: State, pool: Pool) -> list[tuple[int, str | None]]:
+    def _status_members(
+        self, state: State, pool: Pool
+    ) -> list[tuple[int | None, str | None]]:
         """Collect ``(gpu_id, uuid)`` pairs to display in ``pool_status``."""
         known_index_by_uuid: dict[str, int] = {}
         for index, obs in state.signals.items():
@@ -328,12 +344,14 @@ class PoolSignals:
                 known_index_by_uuid[lease.device] = index
 
         if pool.eligible_uuids is not None:
-            members: list[tuple[int, str | None]] = []
-            for pos, uuid in enumerate(pool.eligible_uuids):
+            members: list[tuple[int | None, str | None]] = []
+            for uuid in pool.eligible_uuids:
                 if uuid in pool.excluded_uuids:
                     continue
-                members.append((known_index_by_uuid.get(uuid, pos), uuid))
-            return sorted(members, key=lambda item: (item[0], item[1] or ""))
+                members.append((known_index_by_uuid.get(uuid), uuid))
+            return sorted(
+                members, key=lambda item: (item[0] is None, item[0] or 0, item[1] or "")
+            )
 
         if pool.eligible_all or pool.excluded_uuids:
             by_index: dict[int, str | None] = {}
@@ -352,7 +370,7 @@ class PoolSignals:
                     by_index[index] = None
             return sorted(by_index.items())
 
-        result: list[tuple[int, str | None]] = []
+        result: list[tuple[int | None, str | None]] = []
         for index in range(pool.count):
             row = self._current(state, index)
             member_lease = state.leases.get(index)
@@ -374,6 +392,7 @@ class PoolSignals:
             owned = self._manager.owned()
             working = set(self._working)
             errors = list(self._errors.values())
+            device_errors = dict(self._errors)
         draining = 0
         phase = "absent"
         if pool is not None:
@@ -383,8 +402,10 @@ class PoolSignals:
                     self._current_by_uuid(state, identity)
                     if identity
                     else self._current(state, index)
+                    if index is not None
+                    else None
                 )
-                if row is None:
+                if row is None and identity is None and index is not None:
                     row = self._current(state, index)
                 if identity is None and row is not None:
                     identity = row.uuid
@@ -411,13 +432,18 @@ class PoolSignals:
                 else:
                     device_state = "IDLE"
 
-                if pool.desired_state != "active" or (
-                    identity is not None and (pool.provider, identity) in working
+                if (
+                    device_state == "FENCED"
+                    or index is None
+                    or pool.desired_state != "active"
+                    or (identity is not None and (pool.provider, identity) in working)
                 ):
                     ready = False
                 elif not pool.signal_bytes or pool.standby_gpus == 0:
-                    ready = not actual and not working and not (
-                        current and row is not None and row.error
+                    ready = (
+                        not actual
+                        and not working
+                        and not (current and row is not None and row.error)
                     )
                 elif pool.standby_gpus is not None or pool.max_gpus is not None:
                     # Explicit standby/max_gpus policy: both STANDBY (signaled)
@@ -457,7 +483,8 @@ class PoolSignals:
                         if row
                         else None
                     ),
-                    "error": row.error if current and row is not None else None,
+                    "error": device_errors.get((pool.provider, identity or ""))
+                    or (row.error if current and row is not None else None),
                     "device_state": device_state,
                     "pin": _pin_wire(pool.pins.get(identity)) if identity else None,
                     "fence_reason": (
@@ -531,7 +558,10 @@ class PoolSignals:
             "desired_state": pool.desired_state if pool else None,
             "revision": pool.revision if pool else None,
             "requested_signal_bytes": pool.signal_bytes if pool else 0,
-            "gpus": len(devices) if pool and (pool.eligible_uuids or pool.eligible_all or pool.excluded_uuids) else (pool.count if pool else 0),
+            "gpus": len(devices)
+            if pool
+            and (pool.eligible_uuids or pool.eligible_all or pool.excluded_uuids)
+            else (pool.count if pool else 0),
             "provider": pool.provider if pool else None,
             "devices": devices,
             "draining_reservations": draining,
@@ -551,14 +581,30 @@ class PoolSignals:
             }
         return result
 
-    def read_devices(self, pool: Pool) -> tuple[dict[int, GPUObservation], str]:
+    def _observe(self, pool: Pool, *, fresh: bool = False) -> dict[int, GPUObservation]:
+        with self._probe_lock:
+            cached = self._observation
+            if (
+                not fresh
+                and cached is not None
+                and cached[0] == pool
+                and time.monotonic() - cached[1] < self._observation_ttl_s
+            ):
+                return dict(cached[2])
+            devices = self._probe(pool.provider, pool.count)
+            self._observation = pool, time.monotonic(), dict(devices)
+            return devices
+
+    def read_devices(
+        self, pool: Pool, *, fresh: bool = False
+    ) -> tuple[dict[int, GPUObservation], str]:
         """Read raw usage and adjust only same-instance, UUID-matched signals."""
         with self._lock:
             epochs = self._epochs.copy()
             busy = set(self._working)
             owned = self._manager.owned()
         try:
-            devices = self._probe(pool.provider, pool.count)
+            devices = self._observe(pool, fresh=fresh)
         except ProviderError as exc:
             return {}, str(exc)
         adjusted: dict[int, GPUObservation] = {}
@@ -590,6 +636,7 @@ class PoolSignals:
             changed concurrently.
         """
         key = (pool.provider, identity)
+        self.invalidate(*key)
         with self._lock:
             active = bool(self._manager.actual(*key) or key in self._working)
         if not active:
@@ -669,7 +716,7 @@ class PoolSignals:
             deadline = time.monotonic() + max(0.0, effective_timeout)
             last_error = "GPU VRAM did not settle to <= 4 MiB before grant"
             while True:
-                devices, probe_error = self.read_devices(pool)
+                devices, probe_error = self.read_devices(pool, fresh=True)
                 if not probe_error:
                     by_uuid = {dev.identity: dev for dev in devices.values()}
                     all_clean = True
@@ -735,18 +782,51 @@ class PoolSignals:
                 if state.pool != pool:
                     return None
                 current = state.device_states.get(key[1])
-                if (
-                    size > 0
-                    and current is not None
-                    and current.status in {"FENCED", "EXTERNAL_BUSY"}
-                ):
-                    return None
+                if size > 0:
+                    if pool is None or pool.desired_state != "active":
+                        return None
+                    if key[1] in pool.excluded_uuids or (
+                        pool.eligible_uuids is not None
+                        and key[1] not in pool.eligible_uuids
+                    ):
+                        return None
+                    if any(lease.device == key[1] for lease in state.leases.values()):
+                        return None
+                    if current is not None and current.status in {
+                        "FENCED",
+                        "EXTERNAL_BUSY",
+                        "LEASED",
+                    }:
+                        return None
+                    occupied = {lease.device for lease in state.leases.values()}
+                    occupied.update(
+                        identity
+                        for provider, identity in self._manager.owned()
+                        if provider == key[0]
+                    )
+                    occupied.update(
+                        identity
+                        for provider, identity in self._working
+                        if provider == key[0]
+                    )
+                    if (
+                        pool.max_gpus is not None
+                        and key[1] not in occupied
+                        and len(occupied) >= pool.max_gpus
+                    ):
+                        return None
             if size > 0 and key in self._paused:
                 return None
             self._epochs[key] = self._epochs.get(key, 0) + 1
             self._working[key] = self._working.get(key, 0) + 1
+            epoch = (
+                self._manager.invalidate(*key)
+                if size == 0
+                else self._manager.epoch(*key)
+            )
         try:
-            return self._manager.resize(*key, size)
+            result = self._manager.resize(*key, size, expected_epoch=epoch)
+            return result if self._manager.epoch(*key) == epoch else None
         finally:
             with self._lock:
                 self._epochs[key] += 1
@@ -768,37 +848,37 @@ class PoolSignals:
         with self._publish_lock, self.store.transaction() as state:
             if state.pool != pool:
                 return
-            new_quarantines = {
+            changed = {
                 uuid
-                for uuid, record in state.device_states.items()
-                if record.status == "EXTERNAL_BUSY"
-                and record != observed_states.get(uuid)
+                for uuid in state.device_states.keys() | observed_states.keys()
+                if state.device_states.get(uuid) != observed_states.get(uuid)
             }
             with self._lock:
                 paused = set(self._paused)
-            clean_leased_uuids = {
-                lease.device
-                for lease in state.leases.values()
-                if lease.device and lease.clean_vram
+            leased_uuids = {
+                lease.device for lease in state.leases.values() if lease.device
             }
             if updates:
                 for idx, obs in updates.items():
                     if obs.uuid and (
-                        obs.uuid in new_quarantines
+                        obs.uuid in changed
+                        or obs.uuid in leased_uuids
                         or (pool.provider, obs.uuid) in paused
-                        or (
-                            obs.uuid in clean_leased_uuids
-                            and (obs.actual_bytes or 0) > 0
-                        )
                     ):
                         continue
+                    if (
+                        obs.uuid
+                        and (record := state.device_states.get(obs.uuid)) is not None
+                        and record.status == "FENCED"
+                    ):
+                        obs = replace(obs, ready=False)
                     state.signals[idx] = obs
             if device_states:
                 leased_uuids = {
                     lease.device for lease in state.leases.values() if lease.device
                 }
                 for uuid, record in device_states.items():
-                    if uuid in new_quarantines:
+                    if uuid in changed:
                         continue
                     if (pool.provider, uuid) in paused and record.status == "STANDBY":
                         continue
@@ -809,8 +889,10 @@ class PoolSignals:
                         and record.status != "FENCED"
                     ):
                         continue
-                    if uuid in leased_uuids and record.status in {"IDLE", "STANDBY"}:
+                    if uuid in leased_uuids and record.status != "LEASED":
                         continue
+                    if record.status in {"EXTERNAL_BUSY", "FENCED", "LEASED"}:
+                        self.invalidate(pool.provider, uuid)
                     state.device_states[uuid] = record
                     observed_states[uuid] = record
 
@@ -834,7 +916,10 @@ class PoolSignals:
         pool = state.pool
         mono_now = time.monotonic()
         with self._lock:
-            if pool == self._last_pool and mono_now - self._last_scan < _RECHECK_SECONDS:
+            if (
+                pool == self._last_pool
+                and mono_now - self._last_scan < _RECHECK_SECONDS
+            ):
                 return
             self._last_scan, self._last_pool = mono_now, pool
         if pool is None:
@@ -846,9 +931,7 @@ class PoolSignals:
         # contention reports cannot be overwritten by an older probe.
         observed_states = dict(state.device_states)
         target = (
-            pool.signal_bytes
-            if pool.desired_state == "active" or state.leases
-            else 0
+            pool.signal_bytes if pool.desired_state == "active" or state.leases else 0
         )
 
         # Even when target == 0, still advance EXTERNAL_BUSY cooldown recovery
@@ -1048,7 +1131,9 @@ class PoolSignals:
                 len(clean_unleased), active_leased_count
             )
 
-            def _standby_rank(item: tuple[int, GPUObservation]) -> tuple[int, int, int, int]:
+            def _standby_rank(
+                item: tuple[int, GPUObservation],
+            ) -> tuple[int, int, int, int]:
                 idx, dev = item
                 pin = pool.pins.get(dev.identity)
                 has_role = 0 if (pin is not None and pin.role is not None) else 1
@@ -1093,7 +1178,7 @@ class PoolSignals:
 
         # Build iteration order covering both observed eligible devices and any
         # missing legacy/explicit members so probe errors are published.
-        work_items: list[tuple[int, GPUObservation | None, str | None]] = []
+        work_items: list[tuple[int | None, GPUObservation | None, str | None]] = []
         seen_indices: set[int] = set()
         seen_uuids: set[str] = set()
         for index, dev in sorted(eligible.items()):
@@ -1101,9 +1186,9 @@ class PoolSignals:
             seen_indices.add(index)
             seen_uuids.add(dev.identity)
         if pool.eligible_uuids is not None:
-            for pos, uuid in enumerate(pool.eligible_uuids):
+            for uuid in pool.eligible_uuids:
                 if uuid not in pool.excluded_uuids and uuid not in seen_uuids:
-                    work_items.append((pos, None, uuid))
+                    work_items.append((None, None, uuid))
         elif not pool.eligible_all:
             for index in range(pool.count):
                 if index not in seen_indices:
@@ -1112,26 +1197,35 @@ class PoolSignals:
                         continue
                     work_items.append((index, None, prev.uuid if prev else None))
 
-        for index, device, identity in work_items:
+        for member_index, device, identity in work_items:
             if stopping() or self.store.snapshot().pool != pool:
                 return
             previous = (
                 self._current_by_uuid(state, identity)
                 if identity
-                else self._current(state, index)
+                else self._current(state, member_index)
+                if member_index is not None
+                else None
             )
-            if previous is None:
-                previous = self._current(state, index)
+            if previous is None and identity is None and member_index is not None:
+                previous = self._current(state, member_index)
             if identity is None and previous is not None:
                 identity = previous.uuid
 
             if device is None:
-                size = self._manager.actual(pool.provider, identity) if identity else None
+                if member_index is None:
+                    if identity:
+                        with self._lock:
+                            self._errors[(pool.provider, identity)] = probe_error
+                    continue
+                size = (
+                    self._manager.actual(pool.provider, identity) if identity else None
+                )
                 self._publish(
                     pool,
                     observed_states,
                     {
-                        index: SignalObservation(
+                        member_index: SignalObservation(
                             pool.generation,
                             pool.revision,
                             self.instance,
@@ -1146,11 +1240,14 @@ class PoolSignals:
                 continue
 
             uuid = device.identity
+            assert member_index is not None
             key = (pool.provider, uuid)
+            with self._lock:
+                self._errors.pop(key, None)
             if uuid not in desired_signaled:
                 size = self._manager.actual(*key)
                 cur_rec = effective_states.get(uuid)
-                lease = _lease_for_device(state, index, uuid)
+                lease = _lease_for_device(state, member_index, uuid)
                 new_ds: dict[str, DeviceStateRecord] = {}
                 obs_check = _with_signal(pool, device, size)
                 if (
@@ -1168,7 +1265,7 @@ class PoolSignals:
                     pool,
                     observed_states,
                     {
-                        index: SignalObservation(
+                        member_index: SignalObservation(
                             pool.generation,
                             pool.revision,
                             self.instance,
@@ -1233,7 +1330,7 @@ class PoolSignals:
             if error is None and current_actual < target:
                 continue
             ready = error is None and size is not None and size >= target
-            lease = _lease_for_device(state, index, uuid)
+            lease = _lease_for_device(state, member_index, uuid)
             ds_update: dict[str, DeviceStateRecord] = {}
             if ready and lease is None and uuid in desired_standby:
                 ds_update[uuid] = DeviceStateRecord(
@@ -1243,7 +1340,7 @@ class PoolSignals:
                 pool,
                 observed_states,
                 {
-                    index: SignalObservation(
+                    member_index: SignalObservation(
                         pool.generation,
                         pool.revision,
                         self.instance,

@@ -21,11 +21,11 @@ class DeviceStatus(TypedDict):
     Durations and timestamps are measured in seconds.
     """
 
-    gpu_id: int
+    gpu_id: int | None
     status: str
     uuid: NotRequired[str]
     device_state: NotRequired[str]
-    utilization: NotRequired[int]
+    utilization: NotRequired[int | None]
     memory_used_mib: NotRequired[int]
     signal_mib: NotRequired[int]
     pin: NotRequired[dict[str, str | None] | None]

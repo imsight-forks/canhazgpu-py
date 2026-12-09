@@ -40,7 +40,7 @@ class GPUObservation:
     memory: int
     processes: tuple[GPUProcess, ...] = ()
     signal_mib: int = 0
-    utilization: int = 0
+    utilization: int | None = 0
 
     def is_strict_idle(self, own_signal_mib: int | None = None) -> bool:
         """Check whether the GPU meets the strict idle profile.
@@ -91,6 +91,7 @@ class GPUObservation:
         signal = self.signal_mib if own_signal_mib is None else own_signal_mib
         return (
             not self.processes
+            and self.utilization is not None
             and self.utilization <= util_threshold
             and (self.memory - signal) <= memory_threshold
         )
@@ -220,13 +221,13 @@ def parse_nvidia(devices: str, processes: str) -> dict[int, GPUObservation]:
         if len(row) == 5:
             index_str, identity, model, util_str, memory_str = row
             try:
-                index, utilization, memory = (
-                    int(index_str),
-                    int(util_str),
-                    int(memory_str),
-                )
+                index, memory = int(index_str), int(memory_str)
             except ValueError:
                 continue
+            try:
+                utilization = int(util_str)
+            except ValueError:
+                utilization = None
         elif len(row) == 4:
             index_str, identity, model, memory_str = row
             utilization = 0
@@ -236,7 +237,12 @@ def parse_nvidia(devices: str, processes: str) -> dict[int, GPUObservation]:
                 continue
         else:
             continue
-        if index < 0 or memory < 0 or utilization < 0 or not identity:
+        if (
+            index < 0
+            or memory < 0
+            or (utilization is not None and utilization < 0)
+            or not identity
+        ):
             continue
         if index in observations or identity in identities:
             raise ProviderError("NVIDIA telemetry returned duplicate indices or UUIDs")

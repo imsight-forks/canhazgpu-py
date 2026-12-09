@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -47,8 +49,10 @@ from .state import (
     State,
     Store,
     Waiter,
+    proc_start,
     process_alive,
 )
+from .vram import SignalError
 
 QUEUE_GRACE = 120
 RUN_GRACE = 300
@@ -463,11 +467,15 @@ def _write_grant(
     devices: dict[int, GPUObservation],
     *,
     partial: bool,
+    signals: PoolSignals,
 ) -> None:
     request = waiter.request
     for gpu in indices:
         previous = state.leases.get(gpu)
-        identity = previous.device if previous and previous.device else devices[gpu].identity
+        identity = (
+            previous.device if previous and previous.device else devices[gpu].identity
+        )
+        signals.invalidate(_pool(state).provider, identity)
         state.leases[gpu] = Lease(
             gpu,
             grant,
@@ -517,10 +525,20 @@ def _grant(
     indices: list[int],
     now: float,
     devices: dict[int, GPUObservation],
+    signals: PoolSignals,
 ) -> Outcome:
     grant = uuid4().hex
     sorted_indices = sorted(indices)
-    _write_grant(state, waiter, sorted_indices, grant, now, devices, partial=False)
+    _write_grant(
+        state,
+        waiter,
+        sorted_indices,
+        grant,
+        now,
+        devices,
+        partial=False,
+        signals=signals,
+    )
     state.queue.pop(waiter.request_id, None)
     uuids = tuple(state.leases[index].device for index in sorted_indices)
     outcome = Outcome(
@@ -539,16 +557,16 @@ def _reply(outcome: Outcome) -> dict[str, Any]:
     }
 
 
-def _host_descendants(root_pid: int) -> set[int]:
-    """Collect ``root_pid`` and its live descendants from ``/proc`` (best effort)."""
-    if root_pid <= 0:
-        return set()
+def _host_processes(owner: Peer) -> dict[int, int]:
+    """Collect a verified host process tree with start-time identities."""
+    root_pid = owner.pid
     children: dict[int, list[int]] = {}
+    starts: dict[int, int] = {}
     proc_root = Path("/proc")
     try:
         entries = list(proc_root.iterdir())
     except OSError:
-        return {root_pid}
+        return {}
     for entry in entries:
         if not entry.name.isdecimal():
             continue
@@ -557,10 +575,16 @@ def _host_descendants(root_pid: int) -> set[int]:
             stat_text = entry.joinpath("stat").read_text(
                 encoding="utf-8", errors="replace"
             )
-            ppid = int(stat_text.rpartition(") ")[2].split()[1])
+            fields = stat_text.rpartition(") ")[2].split()
+            if fields[0] in {"Z", "X", "x"}:
+                continue
+            ppid, started = int(fields[1]), int(fields[19])
         except (OSError, ValueError, IndexError):
             continue
         children.setdefault(ppid, []).append(pid)
+        starts[pid] = started
+    if starts.get(root_pid) != owner.start:
+        return {}
     owned = {root_pid}
     stack = [root_pid]
     while stack:
@@ -569,7 +593,27 @@ def _host_descendants(root_pid: int) -> set[int]:
             if child not in owned:
                 owned.add(child)
                 stack.append(child)
-    return owned
+    return {pid: starts[pid] for pid in owned}
+
+
+def _same_pid_namespace(pid: int) -> bool:
+    try:
+        if os.readlink(f"/proc/{pid}/ns/pid") != os.readlink("/proc/self/ns/pid"):
+            return False
+        status = Path(f"/proc/{pid}/status").read_text()
+        ns_line = next(
+            line for line in status.splitlines() if line.startswith("NSpid:")
+        )
+        return [int(value) for value in ns_line.split()[1:]] == [pid]
+    except (OSError, StopIteration, ValueError):
+        return False
+
+
+def _same_process(pid: int, started: int) -> bool:
+    try:
+        return proc_start(pid) == started
+    except OSError:
+        return False
 
 
 def _status(
@@ -583,7 +627,7 @@ def _status(
     pool = _pool(state)
     results: list[dict[str, Any]] = []
 
-    eligible_items: list[tuple[int, GPUObservation | None, str | None]] = []
+    eligible_items: list[tuple[int | None, GPUObservation | None, str | None]] = []
     seen_indices: set[int] = set()
     seen_uuids: set[str] = set()
     for index, observed_dev in sorted(devices.items()):
@@ -592,9 +636,9 @@ def _status(
             seen_indices.add(index)
             seen_uuids.add(observed_dev.identity)
     if pool.eligible_uuids is not None:
-        for pos, member_uuid in enumerate(pool.eligible_uuids):
+        for member_uuid in pool.eligible_uuids:
             if member_uuid not in pool.excluded_uuids and member_uuid not in seen_uuids:
-                eligible_items.append((pos, None, member_uuid))
+                eligible_items.append((None, None, member_uuid))
     elif not pool.eligible_all:
         for index in range(pool.count):
             if index not in seen_indices:
@@ -610,10 +654,10 @@ def _status(
                 if fallback_uuid and fallback_uuid in pool.excluded_uuids:
                     continue
                 eligible_items.append((index, None, fallback_uuid))
-    eligible_items.sort(key=lambda item: (item[0], item[2] or ""))
+    eligible_items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[2] or ""))
 
-    for index, device, identity in eligible_items:
-        lease = state.leases.get(index)
+    for member_index, device, identity in eligible_items:
+        lease = state.leases.get(member_index) if member_index is not None else None
         if lease is None and identity:
             lease = next(
                 (item for item in state.leases.values() if item.device == identity),
@@ -624,7 +668,7 @@ def _status(
 
         if rec is not None and rec.status == "FENCED":
             fenced_result: dict[str, Any] = {
-                "gpu_id": index,
+                "gpu_id": member_index,
                 "status": "FENCED",
                 "device_state": "FENCED",
                 "fence_reason": rec.fence_reason,
@@ -658,7 +702,7 @@ def _status(
             ext_count = len(device.processes) if device is not None else 0
             ext_processes = "process" if ext_count == 1 else "processes"
             ext_result: dict[str, Any] = {
-                "gpu_id": index,
+                "gpu_id": member_index,
                 "status": "UNRESERVED",
                 "device_state": "EXTERNAL_BUSY",
                 "unreserved_users": (
@@ -692,14 +736,22 @@ def _status(
             results.append(ext_result)
             continue
 
-        blocked = signals.member_error(state, index, device) if lease is None else None
-        if blocked or (
-            device is None and (lease is None or not pool.signal_bytes)
-        ):
+        blocked = (
+            (
+                signals.member_error(state, member_index, device)
+                if member_index is not None
+                else "Missing GPU telemetry"
+            )
+            if lease is None
+            else None
+        )
+        if blocked or (device is None and (lease is None or not pool.signal_bytes)):
             err_entry: dict[str, Any] = {
-                "gpu_id": index,
+                "gpu_id": member_index,
                 "status": "ERROR",
-                "error": blocked or error or f"No current telemetry for GPU {index}",
+                "error": blocked
+                or error
+                or f"No current telemetry for GPU {member_index}",
             }
             if identity:
                 err_entry["uuid"] = identity
@@ -710,7 +762,7 @@ def _status(
             results.append(err_entry)
             continue
 
-        result: dict[str, Any] = {"gpu_id": index}
+        result: dict[str, Any] = {"gpu_id": member_index}
         if identity:
             result["uuid"] = identity
         if pin is not None:
@@ -761,9 +813,7 @@ def _status(
             result.update(
                 status="UNRESERVED",
                 device_state="EXTERNAL_BUSY",
-                unreserved_users=sorted(
-                    {process.user for process in device.processes}
-                )
+                unreserved_users=sorted({process.user for process in device.processes})
                 if device is not None and device.processes
                 else None,
                 process_info=(
@@ -777,18 +827,14 @@ def _status(
         else:
             assert device is not None
             own_bytes = signals.actual_bytes(pool.provider, device.identity)
-            op_state = (
-                "STANDBY"
-                if own_bytes > 0 and pool.signal_bytes > 0
-                else "IDLE"
-            )
+            op_state = "STANDBY" if own_bytes > 0 and pool.signal_bytes > 0 else "IDLE"
             result.update(
                 status="AVAILABLE",
                 device_state=op_state,
                 validation_info=f"[validated: {device.memory}MB used]",
             )
-            if index in state.last_released:
-                result["last_released"] = state.last_released[index]
+            if member_index in state.last_released:
+                result["last_released"] = state.last_released[member_index]
         model = detected_model(device.processes) if device is not None else None
         if model:
             result["model_info"] = model
@@ -867,9 +913,41 @@ class Engine:
             )
         )
         self._alive = alive
+        self._process_lock = Lock()
+        self._owned_processes: dict[str, dict[int, int]] = {}
 
-    def _read_devices(self, pool: Pool) -> tuple[dict[int, GPUObservation], str]:
-        return self.signals.read_devices(pool)
+    def _read_devices(
+        self, pool: Pool, *, fresh: bool = False
+    ) -> tuple[dict[int, GPUObservation], str]:
+        return self.signals.read_devices(pool, fresh=fresh)
+
+    def _admin_device(self, snapshot: State, raw_gpu: Any) -> tuple[str, int | None]:
+        pool = _pool(snapshot)
+        known = set(snapshot.device_states) | set(pool.eligible_uuids or ())
+        known.update(row.uuid for row in snapshot.signals.values() if row.uuid)
+        known.update(lease.device for lease in snapshot.leases.values() if lease.device)
+        indices = {
+            row.uuid: index for index, row in snapshot.signals.items() if row.uuid
+        }
+        indices.update(
+            {
+                lease.device: lease.gpu
+                for lease in snapshot.leases.values()
+                if lease.device
+            }
+        )
+        if isinstance(raw_gpu, str) and raw_gpu.strip() in known:
+            uuid = raw_gpu.strip()
+            return uuid, indices.get(uuid)
+        if type(raw_gpu) is int or (isinstance(raw_gpu, str) and raw_gpu.isdecimal()):
+            index = int(raw_gpu)
+            indexed_uuid = next(
+                (uuid for uuid, pos in indices.items() if pos == index), None
+            )
+            if indexed_uuid is not None:
+                return indexed_uuid, index
+        devices, _ = self._read_devices(pool)
+        return _resolve_ref(raw_gpu, devices, known_uuids=known)
 
     def _probe_raw(self, provider: str, count: int) -> dict[int, GPUObservation]:
         return self._probe(provider, count)
@@ -979,9 +1057,7 @@ class Engine:
         if not isinstance(role, str) or role not in ALL_ROLES:
             raise ReservationError(f"Unknown request role {role!r}")
         if socket_scope == "client" and role not in CLIENT_ROLES:
-            raise ReservationError(
-                f"Client socket is not authorized for role {role!r}"
-            )
+            raise ReservationError(f"Client socket is not authorized for role {role!r}")
 
         raw_priority = params.get("priority")
         if raw_priority is None:
@@ -1129,36 +1205,58 @@ class Engine:
         devices: dict[int, GPUObservation],
         now: float,
         *,
-        skip_clean_waiters: frozenset[str] = frozenset(),
-        skip_clean_uuids: frozenset[str] = frozenset(),
+        failed_clean: dict[str, set[str]] | None = None,
     ) -> tuple[str, list[str], str] | None:
         """Advance head-of-line waiters; return pending clean_vram handoff if needed."""
         pool = _pool(state)
+        head = _head(state).request_id if state.queue else None
+        for lease in list(state.leases.values()):
+            if not lease.partial:
+                continue
+            waiter = state.queue.get(lease.request_id)
+            device = devices.get(lease.gpu)
+            if (
+                waiter is None
+                or waiter.request_id != head
+                or device is None
+                or device.identity != lease.device
+                or not _matches_candidate(pool, waiter.request, waiter.owner, device)
+                or not _is_device_idle(device, waiter.request)
+                or self.signals.member_error(state, lease.gpu, device) is not None
+            ):
+                _end(state, lease, now)
         while state.queue and pool.desired_state == "active":
             waiter = _head(state)
-            if waiter.request_id in skip_clean_waiters:
-                return None
+            skip_clean_uuids = frozenset(
+                (failed_clean or {}).get(waiter.request_id, ())
+            )
             if self._alive(waiter.owner) is not True:
                 return None
             held = _partials(state, waiter.request_id)
             # Recheck even partial cards before issuing the full workload grant.
-            if any(
-                index not in devices
-                or devices[index].identity in skip_clean_uuids
-                or self.signals.member_error(state, index, devices[index]) is not None
-                or devices[index].identity != state.leases[index].device
-                or not _matches_candidate(
-                    pool, waiter.request, waiter.owner, devices[index]
-                )
-                or (
-                    (rec := state.device_states.get(devices[index].identity))
-                    is not None
-                    and rec.status in {"FENCED", "EXTERNAL_BUSY"}
-                )
-                or not _is_device_idle(devices[index], waiter.request)
+            invalid = [
+                index
                 for index in held
-            ):
-                return None
+                if (
+                    index not in devices
+                    or devices[index].identity in skip_clean_uuids
+                    or self.signals.member_error(state, index, devices[index])
+                    is not None
+                    or devices[index].identity != state.leases[index].device
+                    or not _matches_candidate(
+                        pool, waiter.request, waiter.owner, devices[index]
+                    )
+                    or (
+                        (rec := state.device_states.get(devices[index].identity))
+                        is not None
+                        and rec.status in {"FENCED", "EXTERNAL_BUSY"}
+                    )
+                    or not _is_device_idle(devices[index], waiter.request)
+                )
+            ]
+            for index in invalid:
+                _end(state, state.leases[index], now)
+            held = _partials(state, waiter.request_id)
             needed = waiter.request.size - len(held)
             cap = _cap_remaining(state, pool, waiter.request_id)
             limit = needed if cap is None else min(needed, cap)
@@ -1188,7 +1286,7 @@ class Engine:
                         [devices[idx].identity for idx in combined],
                         waiter.request.idle_profile,
                     )
-                _grant(state, waiter, combined, now, devices)
+                _grant(state, waiter, combined, now, devices, self.signals)
                 continue
             if selected:
                 _write_grant(
@@ -1199,6 +1297,7 @@ class Engine:
                     now,
                     devices,
                     partial=True,
+                    signals=self.signals,
                 )
             return None
         return None
@@ -1297,13 +1396,9 @@ class Engine:
     ) -> dict[str, Any]:
         """Validate and resolve UUID-first pool policy fields from RPC params."""
         has_eligible = "eligible_gpus" in params or "eligible_uuids" in params
-        raw_eligible = params.get(
-            "eligible_gpus", params.get("eligible_uuids")
-        )
+        raw_eligible = params.get("eligible_gpus", params.get("eligible_uuids"))
         has_excluded = "excluded_gpus" in params or "excluded_uuids" in params
-        raw_excluded = params.get(
-            "excluded_gpus", params.get("excluded_uuids")
-        )
+        raw_excluded = params.get("excluded_gpus", params.get("excluded_uuids"))
         has_max = "max_gpus" in params
         raw_max = params.get("max_gpus")
         has_standby = "standby_gpus" in params
@@ -1367,7 +1462,9 @@ class Engine:
             if raw_eligible is None:
                 updates["eligible_uuids"] = None
                 updates["eligible_all"] = False
-            elif isinstance(raw_eligible, str) and raw_eligible.strip().lower() == "all":
+            elif (
+                isinstance(raw_eligible, str) and raw_eligible.strip().lower() == "all"
+            ):
                 updates["eligible_uuids"] = None
                 updates["eligible_all"] = True
             else:
@@ -1595,7 +1692,11 @@ class Engine:
             raise ReservationError("An allocation requires a request ID")
         if peer.start <= 0 or not peer.boot:
             raise ReservationError("The service cannot verify the requesting process")
-        devices, error = self._read_devices(pool)
+        devices, error = self._read_devices(
+            pool,
+            fresh=params.get("idle_profile") == "strict"
+            or bool(params.get("clean_vram")),
+        )
         request = self._request(
             params,
             peer,
@@ -1604,14 +1705,8 @@ class Engine:
             devices=devices if not error else None,
         )
 
-        # Loop across candidate clean_vram handoffs outside SQLite transactions
-        # without ever raising on dirty VRAM; dirty candidates are skipped.
-        failed_clean_uuids: set[str] = set()
-        failed_clean_waiters: set[str] = set()
-        max_attempts = max(4, len(devices) + 2)
-        for _attempt in range(max_attempts):
-            pending_clean_immediate: list[int] | None = None
-            pending_clean_queued: tuple[str, list[str], str] | None = None
+        failed_clean: dict[str, set[str]] = {}
+        for _attempt in range(max(4, len(devices) + 2)):
             with self.store.transaction() as state:
                 if state.pool != pool:
                     raise ReservationError(
@@ -1631,7 +1726,9 @@ class Engine:
                         for gpu in outcome.ids
                     ):
                         return _reply(
-                            replace(outcome, state="expired", ids=(), uuids=(), grant="")
+                            replace(
+                                outcome, state="expired", ids=(), uuids=(), grant=""
+                            )
                         )
                     if (
                         outcome.state == "granted"
@@ -1647,192 +1744,95 @@ class Engine:
                     return _reply(outcome)
                 if pool.desired_state != "active":
                     raise ReservationError("GPU pool is stopped or draining")
-                if waiter := state.queue.get(request_id):
+                waiter = state.queue.get(request_id)
+                if waiter is not None:
                     if not _matches_process(waiter.owner, peer):
-                        raise ReservationError("Queue entry is owned by another process")
-                    if request.eligible_uuids is not None and (
-                        set(request.eligible_uuids)
-                        != set(waiter.request.eligible_uuids or ())
-                    ):
+                        raise ReservationError(
+                            "Queue entry is owned by another process"
+                        )
+                    if request.eligible_uuids is not None and set(
+                        request.eligible_uuids
+                    ) != set(waiter.request.eligible_uuids or ()):
                         raise ReservationError(
                             "Cannot change eligible_uuids for a queued request"
                         )
                     waiter = replace(waiter, heartbeat=now)
-                    state.queue[request_id] = waiter
-                    pending_clean_queued = self._advance(
-                        state,
-                        devices,
-                        now,
-                        skip_clean_waiters=frozenset(failed_clean_waiters),
-                        skip_clean_uuids=frozenset(failed_clean_uuids),
-                    )
-                    if pending_clean_queued is None:
-                        return self._waiting_result(state, waiter)
                 else:
-                    if error or (
-                        request.ids
-                        and any(index not in devices for index in request.ids)
-                    ):
-                        raise ReservationError(
-                            error or "Missing GPU telemetry for requested device"
-                        )
-                    if not devices:
-                        raise ReservationError("No GPU telemetry available")
+                    if error or not devices:
+                        raise ReservationError(error or "No GPU telemetry available")
                     self._validate_target_policy(pool, request, peer, devices)
-                    # Let higher-or-equal priority queued waiters claim first if
-                    # any are waiting ahead of this new request.
-                    if state.queue and _head(state).request.priority >= request.priority:
-                        pending_clean_queued = self._advance(
-                            state,
-                            devices,
-                            now,
-                            skip_clean_waiters=frozenset(failed_clean_waiters),
-                            skip_clean_uuids=frozenset(failed_clean_uuids),
+                    candidates = [
+                        device
+                        for device in devices.values()
+                        if _matches_candidate(pool, request, peer, device)
+                    ]
+                    if request.ids:
+                        candidates = [
+                            device
+                            for device in candidates
+                            if device.index in request.ids
+                        ]
+                    elif request.uuids:
+                        candidates = [
+                            device
+                            for device in candidates
+                            if device.identity in request.uuids
+                        ]
+                    if len(candidates) < request.size:
+                        raise ReservationError(
+                            "Unsatisfiable GPU selection after exclusions and pins"
                         )
-                    if pending_clean_queued is None:
-                        waiter = Waiter(request_id, peer, request, now, now)
-                        cap = _cap_remaining(state, pool)
-                        free = _available(
-                            state,
-                            request,
-                            peer,
-                            devices,
-                            self.signals,
-                            extra_exclude_uuids=frozenset(failed_clean_uuids),
+                    waiter = Waiter(request_id, peer, request, now, now)
+                state.queue[request_id] = waiter
+                pending = self._advance(state, devices, now, failed_clean=failed_clean)
+                if outcome := state.outcomes.get(request_id):
+                    return _reply(outcome)
+                if pending is None:
+                    if request.nonblock:
+                        _finish_wait(state, waiter, "busy", now)
+                        return _reply(state.outcomes[request_id])
+                    return self._waiting_result(state, waiter)
+            queued_id, uuids, profile = pending
+            with self.signals.clean_vram_handoff(pool, uuids, idle_profile=profile) as (
+                verified,
+                fresh,
+                _,
+            ):
+                if verified:
+                    with self.store.transaction() as state:
+                        if state.pool != pool or pool.desired_state != "active":
+                            raise ReservationError(
+                                "GPU pool is stopping or changed during handoff"
+                            )
+                        self._expire(state, fresh, self._clock())
+                        self._advance(
+                            state, fresh, self._clock(), failed_clean=failed_clean
                         )
-                        can_grant = len(free) >= request.size and (
-                            cap is None or request.size <= cap
-                        )
-                        if can_grant:
-                            if not request.ids and not request.uuids:
-                                free = _sort_candidates(
-                                    state, free, request.label, devices, pool
-                                )
-                            chosen = free[: request.size]
-                            if request.clean_vram and self._needs_clean_handoff(
-                                pool, chosen, devices, request.idle_profile
-                            ):
-                                pending_clean_immediate = chosen
-                            else:
-                                return _reply(
-                                    _grant(state, waiter, chosen, now, devices)
-                                )
-                        elif request.nonblock:
-                            outcome = Outcome(peer, "busy", (), "", now)
-                            state.outcomes[request_id] = outcome
+                        if outcome := state.outcomes.get(request_id):
                             return _reply(outcome)
-                        else:
-                            state.queue[request_id] = waiter
-                            pending_clean_queued = self._advance(
-                                state,
-                                devices,
-                                now,
-                                skip_clean_waiters=frozenset(failed_clean_waiters),
-                                skip_clean_uuids=frozenset(failed_clean_uuids),
+                else:
+                    dirty = {
+                        uuid
+                        for uuid in uuids
+                        if not any(
+                            device.identity == uuid
+                            and not self._needs_clean_handoff(
+                                pool, [index], fresh, profile
                             )
-                            if pending_clean_queued is None:
-                                return self._waiting_result(state, waiter)
-
-            if pending_clean_queued is not None:
-                queued_id, target_uuids, idle_profile = pending_clean_queued
-                with self.signals.clean_vram_handoff(
-                    pool, target_uuids, idle_profile=idle_profile
-                ) as (verified, fresh_devices, _):
-                    if verified:
-                        with self.store.transaction() as state:
-                            if state.pool == pool:
-                                now = self._clock()
-                                self._expire(state, fresh_devices, now)
-                                self._advance(
-                                    state,
-                                    fresh_devices,
-                                    now,
-                                    skip_clean_waiters=frozenset(failed_clean_waiters),
-                                    skip_clean_uuids=frozenset(failed_clean_uuids),
-                                )
-                                if existing := state.outcomes.get(request_id):
-                                    return _reply(existing)
-                                if queued := state.queue.get(request_id):
-                                    return self._waiting_result(state, queued)
-                    else:
-                        failed_clean_uuids.update(target_uuids)
-                        failed_clean_waiters.add(queued_id)
-                    devices = fresh_devices or devices
-                continue
-
-            if pending_clean_immediate is not None:
-                chosen_uuids = [devices[idx].identity for idx in pending_clean_immediate]
-                with self.signals.clean_vram_handoff(
-                    pool, chosen_uuids, idle_profile=request.idle_profile
-                ) as (verified, fresh_devices, _):
-                    if verified:
-                        with self.store.transaction() as state:
-                            if state.pool != pool:
-                                raise ReservationError(
-                                    "GPU pool changed while preparing clean VRAM grant."
-                                )
-                            now = self._clock()
-                            self._expire(state, fresh_devices, now)
-                            if pool.desired_state != "active":
-                                raise ReservationError("GPU pool is stopped or draining")
-                            cap = _cap_remaining(state, pool)
-                            available_now = set(
-                                _available(
-                                    state, request, peer, fresh_devices, self.signals
-                                )
-                            )
-                            if (
-                                (cap is None or len(pending_clean_immediate) <= cap)
-                                and all(
-                                    idx in available_now
-                                    and not self._needs_clean_handoff(
-                                        pool,
-                                        [idx],
-                                        fresh_devices,
-                                        request.idle_profile,
-                                    )
-                                    for idx in pending_clean_immediate
-                                )
-                            ):
-                                waiter = Waiter(request_id, peer, request, now, now)
-                                return _reply(
-                                    _grant(
-                                        state,
-                                        waiter,
-                                        pending_clean_immediate,
-                                        now,
-                                        fresh_devices,
-                                    )
-                                )
-                    devices = fresh_devices or devices
-                    if not verified:
-                        failed_clean_uuids.update(chosen_uuids)
-                        if not request.ids and not request.uuids:
-                            continue
-                        if request.nonblock:
-                            with self.store.transaction() as state:
-                                now = self._clock()
-                                outcome = Outcome(peer, "busy", (), "", now)
-                                state.outcomes[request_id] = outcome
-                                return _reply(outcome)
-                        with self.store.transaction() as state:
-                            now = self._clock()
-                            waiter = Waiter(request_id, peer, request, now, now)
-                            state.queue[request_id] = waiter
-                            return self._waiting_result(state, waiter)
-
+                            for index, device in fresh.items()
+                        )
+                    }
+                    failed_clean.setdefault(queued_id, set()).update(dirty or uuids)
+                devices = fresh or devices
         with self.store.transaction() as state:
-            now = self._clock()
-            if existing := state.outcomes.get(request_id):
-                return _reply(existing)
-            if queued := state.queue.get(request_id):
-                return self._waiting_result(state, queued)
-            if request.nonblock:
-                outcome = Outcome(peer, "busy", (), "", now)
-                state.outcomes[request_id] = outcome
+            if state.pool != pool or pool.desired_state != "active":
+                raise ReservationError("GPU pool is stopping or changed during handoff")
+            if outcome := state.outcomes.get(request_id):
                 return _reply(outcome)
-            waiter = Waiter(request_id, peer, request, now, now)
-            state.queue[request_id] = waiter
+            waiter = state.queue[request_id]
+            if request.nonblock:
+                _finish_wait(state, waiter, "busy", self._clock())
+                return _reply(state.outcomes[request_id])
             return self._waiting_result(state, waiter)
 
     def _cancel(self, params: dict[str, Any], peer: Peer) -> dict[str, Any]:
@@ -2057,19 +2057,7 @@ class Engine:
         if raw_gpu is None:
             raise ReservationError("fence requires a GPU identifier")
         reason = str(params.get("reason") or "")
-        devices, _ = self._read_devices(pool)
-        known_uuids = (
-            set(snapshot.device_states.keys())
-            | {obs.uuid for obs in snapshot.signals.values() if obs.uuid}
-            | {lease.device for lease in snapshot.leases.values() if lease.device}
-            | set(pool.eligible_uuids or ())
-        )
-        uuid, index = _resolve_ref(
-            raw_gpu,
-            devices,
-            known_uuids=known_uuids,
-            allow_unobserved_uuid=False,
-        )
+        uuid, index = self._admin_device(snapshot, raw_gpu)
         now = self._clock()
         with self.store.transaction() as state:
             if state.pool != pool:
@@ -2086,6 +2074,9 @@ class Engine:
                 fences=fences,
             )
             state.device_states[uuid] = record
+            for lease in list(state.leases.values()):
+                if lease.partial and (lease.device == uuid or lease.gpu == index):
+                    _end(state, lease, now)
             # A fence preserves any pre-existing grant. Report it while holding
             # the same transaction that bars new grants, so a repair can wait.
             lease_active = any(
@@ -2100,10 +2091,7 @@ class Engine:
                 )
         # Commit the fence before releasing the signal so a failed driver
         # cleanup still leaves the GPU unavailable to other callers.
-        try:
-            self.signals.release_device(pool, uuid)
-        finally:
-            self.signals.notify()
+        self._release_signal(pool, uuid, index)
         return {
             "gpu_uuid": uuid,
             "gpu_id": index,
@@ -2116,6 +2104,29 @@ class Engine:
             "lease_active": lease_active,
         }
 
+    def _release_signal(self, pool: Pool, uuid: str, index: int | None) -> None:
+        error = None
+        try:
+            self.signals.release_device(pool, uuid)
+        except SignalError as exc:
+            error = str(exc)
+        with self.store.transaction() as state:
+            observation = state.signals.get(index) if index is not None else None
+            if (
+                index is not None
+                and state.pool == pool
+                and observation is not None
+                and observation.uuid == uuid
+            ):
+                state.signals[index] = replace(
+                    observation,
+                    actual_bytes=self.signals.actual_bytes(pool.provider, uuid),
+                    ready=False,
+                    error=error,
+                    observed_at=self._clock(),
+                )
+        self.signals.notify()
+
     def _unfence(self, params: dict[str, Any]) -> dict[str, Any]:
         owner = _fence_owner(params)
         snapshot = self.store.snapshot()
@@ -2123,18 +2134,7 @@ class Engine:
         raw_gpu = params.get("gpu", params.get("gpu_uuid", params.get("gpu_id")))
         if raw_gpu is None:
             raise ReservationError("unfence requires a GPU identifier")
-        devices, _ = self._read_devices(pool)
-        known_uuids = (
-            set(snapshot.device_states.keys())
-            | {obs.uuid for obs in snapshot.signals.values() if obs.uuid}
-            | set(pool.eligible_uuids or ())
-        )
-        uuid, index = _resolve_ref(
-            raw_gpu,
-            devices,
-            known_uuids=known_uuids,
-            allow_unobserved_uuid=False,
-        )
+        uuid, index = self._admin_device(snapshot, raw_gpu)
         now = self._clock()
         with self.store.transaction() as state:
             if state.pool != pool:
@@ -2169,6 +2169,7 @@ class Engine:
     def _report_contention(
         self,
         params: dict[str, Any],
+        peer: Peer,
         *,
         socket_scope: SocketScope = "admin",
     ) -> dict[str, Any]:
@@ -2195,18 +2196,14 @@ class Engine:
             | set(pool.eligible_uuids or ())
         )
         resolved_targets = [
-            _resolve_ref(item, devices, known_uuids=known_uuids)
-            for item in raw_targets
+            _resolve_ref(item, devices, known_uuids=known_uuids) for item in raw_targets
         ]
         # Validate pool membership and client-scope judge protections upfront
         # before releasing any signals or mutating state.
         for uuid, index in resolved_targets:
             if (
                 uuid in pool.excluded_uuids
-                or (
-                    pool.eligible_uuids is not None
-                    and uuid not in pool.eligible_uuids
-                )
+                or (pool.eligible_uuids is not None and uuid not in pool.eligible_uuids)
                 or (index is not None and not pool.is_member(index, uuid))
             ):
                 raise ReservationError(
@@ -2219,20 +2216,16 @@ class Engine:
                         f"Client socket is not authorized to report contention on judge-pinned GPU {uuid}"
                     )
                 for lease in snapshot.leases.values():
-                    if not lease.partial and (
-                        lease.device == uuid
-                        or (index is not None and lease.gpu == index)
-                    ) and lease.role == "judge":
+                    if (
+                        (
+                            lease.device == uuid
+                            or (index is not None and lease.gpu == index)
+                        )
+                        and lease.role == "judge"
+                    ):
                         raise ReservationError(
                             f"Client socket is not authorized to report contention on judge-leased GPU {uuid}"
                         )
-
-        # Yield any daemon VRAM signals on non-fenced contested cards first.
-        for uuid, _ in resolved_targets:
-            current = snapshot.device_states.get(uuid)
-            if current is not None and current.status == "FENCED":
-                continue
-            self.signals.release_device(pool, uuid)
 
         now = self._clock()
         marked: list[str] = []
@@ -2243,11 +2236,31 @@ class Engine:
                 raise ReservationError("GPU pool changed while reporting contention")
             if socket_scope == "client":
                 for uuid, index in resolved_targets:
+                    owned = [
+                        lease
+                        for lease in state.leases.values()
+                        if lease.device == uuid
+                        or (index is not None and lease.gpu == index)
+                    ]
+                    if not any(
+                        not lease.partial
+                        and not lease.released
+                        and lease.owner.uid == peer.uid
+                        and lease.role in CLIENT_ROLES
+                        and (lease.expires is None or now < lease.expires)
+                        for lease in owned
+                    ):
+                        raise ReservationError(
+                            "Client socket requires an active owned GPU lease to report contention"
+                        )
                     for lease in state.leases.values():
-                        if not lease.partial and (
-                            lease.device == uuid
-                            or (index is not None and lease.gpu == index)
-                        ) and lease.role == "judge":
+                        if (
+                            (
+                                lease.device == uuid
+                                or (index is not None and lease.gpu == index)
+                            )
+                            and lease.role == "judge"
+                        ):
                             raise ReservationError(
                                 f"Client socket is not authorized to report contention on judge-leased GPU {uuid}"
                             )
@@ -2270,6 +2283,9 @@ class Engine:
                     clean_scans=0,
                     updated_at=now,
                 )
+                for lease in list(state.leases.values()):
+                    if lease.partial and (lease.device == uuid or lease.gpu == index):
+                        _end(state, lease, now)
                 if index is not None and index in state.signals:
                     state.signals[index] = replace(
                         state.signals[index],
@@ -2278,6 +2294,9 @@ class Engine:
                         observed_at=now,
                     )
                 marked.append(uuid)
+        for uuid, index in resolved_targets:
+            if uuid in marked:
+                self._release_signal(pool, uuid, index)
         self.signals.notify()
         return {
             "marked": marked,
@@ -2298,9 +2317,7 @@ class Engine:
         if not isinstance(role, str) or role not in ALL_ROLES:
             raise ReservationError(f"Unknown request role {role!r}")
         if socket_scope == "client" and role not in CLIENT_ROLES:
-            raise ReservationError(
-                f"Client socket is not authorized for role {role!r}"
-            )
+            raise ReservationError(f"Client socket is not authorized for role {role!r}")
         idle_profile = params.get("idle_profile", "normal")
         if not isinstance(idle_profile, str) or idle_profile not in IDLE_PROFILES:
             raise ReservationError(f"Unknown idle profile {idle_profile!r}")
@@ -2353,7 +2370,11 @@ class Engine:
                     continue
                 if dev.identity in exclude_set:
                     continue
-                if target_uuids and not any_eligible and dev.identity not in target_uuids:
+                if (
+                    target_uuids
+                    and not any_eligible
+                    and dev.identity not in target_uuids
+                ):
                     continue
                 checked_uuids.append(dev.identity)
                 if cap_exhausted:
@@ -2400,9 +2421,11 @@ class Engine:
         raw_pids = params.get("known_pids", [])
         if not isinstance(raw_pids, (list, tuple)):
             raise ReservationError("known_pids must be a list of PIDs")
-        known_pids = {
-            pid for pid in raw_pids if type(pid) is int and pid > 0
-        }
+        known_pids = (
+            {pid for pid in raw_pids if type(pid) is int and pid > 0}
+            if _same_pid_namespace(peer.pid)
+            else set()
+        )
 
         snapshot = self.store.snapshot()
         pool = _pool(snapshot)
@@ -2423,11 +2446,28 @@ class Engine:
         if not leases:
             return {"active": False, "observed_at": now, "devices": []}
 
-        devices, error = self._read_devices(pool)
+        before = _host_processes(leases[0].owner)
+        devices, error = self._read_devices(pool, fresh=True)
         if error:
             raise ReservationError(error)
         by_uuid = {dev.identity: dev for dev in devices.values()}
-        owned_pids = known_pids | _host_descendants(leases[0].owner.pid)
+        after = _host_processes(leases[0].owner)
+        with self._process_lock:
+            previous = {
+                pid: started
+                for pid, started in self._owned_processes.get(grant, {}).items()
+                if _same_process(pid, started)
+            }
+            verified = previous | before | after
+            # Namespace-local PID hints can only confirm identities already
+            # established by the daemon, never add an unverified host process.
+            owned_pids = set(verified) | (known_pids & verified.keys())
+            self._owned_processes = {
+                key: value
+                for key, value in self._owned_processes.items()
+                if any(lease.grant == key for lease in snapshot.leases.values())
+            }
+            self._owned_processes[grant] = dict(list(verified.items())[-4096:])
 
         device_reports: list[dict[str, Any]] = []
         for lease in sorted(leases, key=lambda item: item.gpu):
@@ -2437,26 +2477,30 @@ class Engine:
             foreign_pids = [
                 proc.pid for proc in dev.processes if proc.pid not in owned_pids
             ]
-            device_reports.append(
-                {
-                    "gpu_id": dev.index,
-                    "gpu_uuid": dev.identity,
-                    "memory_used_mib": dev.memory,
-                    "signal_mib": dev.signal_mib,
-                    "utilization_pct": dev.utilization,
-                    "processes": [
-                        {
-                            "pid": proc.pid,
-                            "name": proc.name,
-                            "user": proc.user,
-                            "memory_mib": proc.memory_mib,
-                        }
-                        for proc in dev.processes
-                    ],
-                    "foreign_pids": foreign_pids,
-                    "foreign_pid_count": len(foreign_pids),
-                }
-            )
+            report = {
+                "gpu_id": dev.index,
+                "gpu_uuid": dev.identity,
+                "memory_used_mib": dev.memory,
+                "signal_mib": dev.signal_mib,
+                "utilization_pct": dev.utilization,
+                "processes": [
+                    {
+                        "pid": proc.pid,
+                        "name": proc.name,
+                        "user": proc.user,
+                        "memory_mib": proc.memory_mib,
+                    }
+                    for proc in dev.processes
+                ],
+                "foreign_pids": foreign_pids,
+                "foreign_pid_count": len(foreign_pids),
+            }
+            if socket_scope == "client":
+                report.pop("foreign_pids")
+                report["processes"] = [
+                    {"memory_mib": proc.memory_mib} for proc in dev.processes
+                ]
+            device_reports.append(report)
         return {
             "active": True,
             "observed_at": now,
@@ -2538,9 +2582,7 @@ class Engine:
         if socket_scope not in {"admin", "client"}:
             raise ReservationError(f"Unknown socket scope {socket_scope!r}")
         if socket_scope == "client" and method in _ADMIN_ONLY_METHODS:
-            raise ReservationError(
-                f"Client socket is not authorized for {method}"
-            )
+            raise ReservationError(f"Client socket is not authorized for {method}")
         if method == "admin":
             return self._admin(params)
         if method in {
@@ -2569,7 +2611,7 @@ class Engine:
         if method == "verify_grant":
             return self._verify_grant(params)
         if method == "report_contention":
-            return self._report_contention(params, socket_scope=socket_scope)
+            return self._report_contention(params, peer, socket_scope=socket_scope)
         if method == "wait_idle":
             return self._wait_idle(params, peer, socket_scope=socket_scope)
         if method == "check_contention":

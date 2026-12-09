@@ -59,6 +59,7 @@ _STATUS_COLOR = {
     "IN_USE": ("● IN_USE   ", "blue"),
     "UNRESERVED": ("⚠ UNRESERVED", "yellow"),
     "ERROR": ("✗ ERROR    ", "red"),
+    "FENCED": ("✗ FENCED   ", "red"),
 }
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
