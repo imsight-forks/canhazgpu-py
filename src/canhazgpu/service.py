@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -207,15 +208,17 @@ def start(settings: Settings) -> dict[str, Any]:
 def stop(settings: Settings, *, socket_explicit: bool = False) -> dict[str, Any]:
     """Request shutdown of the selected operator-owned service."""
     path = settings.socket if socket_explicit else selected_socket(settings)
+    endpoint = Path(path)
     health = call(path, "health")
+    before = endpoint.stat()
     call(path, "stop", instance=health["instance"])
     deadline = time.monotonic() + _STARTUP_TIMEOUT
     while time.monotonic() < deadline:
         try:
-            latest = call(path, "health")
-        except ServiceUnavailable:
+            current = endpoint.stat()
+        except FileNotFoundError:
             return {"running": False, "socket": path}
-        if latest["instance"] != health["instance"]:
+        if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
             raise ServiceError("A new service appeared during shutdown")
         time.sleep(0.1)
     raise ServiceError(f"Service did not stop at {path}")
@@ -280,6 +283,7 @@ def _prepare_endpoint(endpoint: Path) -> None:
 def _serve(
     settings: Settings, instance: str, *, foreground: bool = False
 ) -> dict[str, Any]:
+    from .pools import PoolSignals
     from .reservations import Engine
     from .state import Peer, SQLiteStore, Store, boot_id, proc_start
 
@@ -317,8 +321,24 @@ def _serve(
             if database.is_symlink():
                 raise ServiceError(f"Database path must be a regular file: {database}")
             store = SQLiteStore(database)
-        engine = Engine(store, settings.memory_threshold)
+        signals = PoolSignals(store, instance=instance, publish_lock=dispatch_lock)
+        engine = Engine(store, settings.memory_threshold, signals=signals)
         engine.tick()
+
+        def reconcile_pool() -> None:
+            last_error = None
+            while not stopping.is_set():
+                try:
+                    signals.reconcile(stopping.is_set)
+                except (RuntimeError, OSError, sqlite3.Error) as exc:
+                    if str(exc) != last_error:
+                        last_error = str(exc)
+                        print(
+                            f"Pool reconciliation: {exc}", file=sys.stderr, flush=True
+                        )
+                else:
+                    last_error = None
+                stopping.wait(0.25)
 
         class Handler(socketserver.StreamRequestHandler):
             """Read a bounded request with kernel-supplied caller credentials."""
@@ -345,7 +365,12 @@ def _serve(
                         or not isinstance(params, dict)
                     ):
                         raise ServiceError("Invalid request or protocol version")
-                    with dispatch_lock:
+                    lock = (
+                        nullcontext()
+                        if method in {"health", "pool_status"}
+                        else dispatch_lock
+                    )
+                    with lock:
                         if method == "health":
                             result: Any = {
                                 "running": True,
@@ -371,9 +396,17 @@ def _serve(
                         elif stopping.is_set():
                             raise ServiceError("Service is stopping")
                         else:
-                            if method == "admin" and uid not in {0, owner_uid}:
+                            operator_operation = method in {
+                                "admin",
+                                "pool_create",
+                                "pool_start",
+                                "pool_set",
+                                "pool_stop",
+                                "pool_delete",
+                            }
+                            if operator_operation and uid not in {0, owner_uid}:
                                 raise ServiceError(
-                                    "Operator authorization required for admin"
+                                    f"Operator authorization required for {method}"
                                 )
                             process_start = proc_start(pid)
                             if process_start is None:
@@ -414,6 +447,7 @@ def _serve(
         ) as server:
             server.server_bind()
             info = endpoint.lstat()
+            maintenance: threading.Thread | None = None
             try:
                 if settings.group is not None:
                     gid = (
@@ -432,6 +466,10 @@ def _serve(
 
                 signal.signal(signal.SIGTERM, request_shutdown)
                 signal.signal(signal.SIGINT, request_shutdown)
+                maintenance = threading.Thread(
+                    target=reconcile_pool, name="pool-signals"
+                )
+                maintenance.start()
                 if foreground:
                     print(
                         f"canhazgpu service listening on {settings.socket}", flush=True
@@ -453,10 +491,16 @@ def _serve(
                     engine.shutdown()
             finally:
                 try:
-                    if endpoint.lstat().st_ino == info.st_ino:
-                        endpoint.unlink()
-                except FileNotFoundError:
-                    pass
+                    stopping.set()
+                    if maintenance is not None:
+                        maintenance.join()
+                    signals.close()
+                finally:
+                    try:
+                        if endpoint.lstat().st_ino == info.st_ino:
+                            endpoint.unlink()
+                    except FileNotFoundError:
+                        pass
     return {"running": False, "socket": settings.socket}
 
 

@@ -8,9 +8,12 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
+from uuid import uuid4
+
+MAX_SIGNAL_BYTES = 2**63 - 1
 
 
 @dataclass(frozen=True)
@@ -26,10 +29,52 @@ class Peer:
 
 @dataclass(frozen=True)
 class Pool:
-    """The initialized GPU count and provider."""
+    """Persisted membership and operator intent for the host pool.
+
+    A blank generation identifies a legacy record until its first transaction.
+    """
 
     count: int
     provider: str
+    generation: str = ""
+    revision: int = 0
+    desired_state: Literal["active", "stopped"] = "active"
+    signal_bytes: int = 0
+
+    def __post_init__(self) -> None:
+        if type(self.count) is not int or self.count <= 0:
+            raise ValueError("GPU count must be a positive integer")
+        if self.provider not in {"nvidia", "amd", "fake"}:
+            raise ValueError("Unknown pool GPU provider")
+        if self.desired_state not in {"active", "stopped"}:
+            raise ValueError("Unknown desired pool state")
+        if type(self.revision) is not int or self.revision < 0:
+            raise ValueError("Pool revision must be a nonnegative integer")
+        if (
+            type(self.signal_bytes) is not int
+            or not 0 <= self.signal_bytes <= MAX_SIGNAL_BYTES
+        ):
+            raise ValueError("Signal size must be a nonnegative byte count in range")
+        if self.signal_bytes and self.provider == "amd":
+            raise ValueError("VRAM signaling is not supported for AMD pools")
+
+
+@dataclass(frozen=True)
+class SignalObservation:
+    """Observed allocation for one member, keyed to its pool and service.
+
+    Persisted observations are informational. Only the owning service can use
+    current observations and live handles to adjust GPU usage.
+    """
+
+    generation: str
+    revision: int
+    instance: str
+    uuid: str | None
+    actual_bytes: int | None
+    ready: bool
+    observed_at: float
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +163,13 @@ class State:
     history: list[History] = field(default_factory=list)
     outcomes: dict[str, Outcome] = field(default_factory=dict)
     last_released: dict[int, float] = field(default_factory=dict)
+    signals: dict[int, SignalObservation] = field(default_factory=dict)
+
+
+def assign_pool_generation(state: State) -> None:
+    """Assign a stable generation before publishing a legacy or new pool."""
+    if state.pool is not None and not state.pool.generation:
+        state.pool = replace(state.pool, generation=uuid4().hex)
 
 
 class Store(Protocol):
@@ -216,6 +268,8 @@ def _load(connection: sqlite3.Connection) -> State:
             state.outcomes[key] = _decode_record(Outcome, data)
         elif bucket == "released":
             state.last_released[int(key)] = float(data)
+        elif bucket == "signal":
+            state.signals[int(key)] = SignalObservation(**json.loads(data))
         else:
             raise sqlite3.DatabaseError(f"Unknown pool record type {bucket!r}")
     return state
@@ -230,6 +284,7 @@ def _rows(state: State) -> dict[tuple[str, str], _Row]:
         ("queue", state.queue.items()),
         ("history", ((f"{row.grant}:{row.gpu}", row) for row in state.history)),
         ("outcome", state.outcomes.items()),
+        ("signal", ((str(gpu), value) for gpu, value in state.signals.items())),
     ):
         rows.extend(
             _Row(bucket, key, json.dumps(asdict(value))) for key, value in records
@@ -266,6 +321,7 @@ class SQLiteStore:
             state = _load(connection)
             before = copy.deepcopy(state)
             yield state
+            assign_pool_generation(state)
             if before != state:
                 previous = _rows(before)
                 updated = _rows(state)

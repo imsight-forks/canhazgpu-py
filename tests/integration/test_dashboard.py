@@ -258,6 +258,106 @@ def test_cli_report_reference_active_run_accounting(
     assert json.loads(queue_output(_EMPTY_QUEUE, json_output=True))["entries"] is None
 
 
+def test_pool_exposes_the_local_snapshot_during_resize(
+    stub_ssh: list[tuple[str, str]],
+) -> None:
+    requested_bytes = 512 * 1024**2
+    ready = {
+        "gpu_id": 0,
+        "uuid": "GPU-first",
+        "actual_signal_bytes": requested_bytes,
+        "ready": True,
+        "observed_at": "2026-12-09T00:00:00Z",
+        "error": None,
+    }
+    pending = {
+        "gpu_id": 1,
+        "uuid": "GPU-second",
+        "actual_signal_bytes": None,
+        "ready": False,
+        "observed_at": None,
+        "error": None,
+    }
+    starting = {
+        "phase": "starting",
+        "desired_state": "active",
+        "revision": 2,
+        "requested_signal_bytes": requested_bytes,
+        "gpus": 2,
+        "provider": "nvidia",
+        "draining_reservations": 0,
+        "devices": [ready, pending],
+    }
+    failed = {
+        **pending,
+        "actual_signal_bytes": requested_bytes // 2,
+        "observed_at": "2026-12-09T00:00:01Z",
+        "error": "Out of memory",
+    }
+    degraded = {**starting, "phase": "degraded", "devices": [ready, failed]}
+    snapshots = iter((starting, degraded))
+
+    def local(operation: str, **kwargs: object) -> object:
+        assert operation == "pool_status"
+        assert not kwargs
+        return next(snapshots)
+
+    client = create_app(local, remote_hosts=("working",)).test_client()
+    assert b'class="section hidden" id="pool-section"' in client.get("/").data
+    for expected in (starting, degraded):
+        response = client.get("/api/pool")
+        assert response.status_code == 200
+        assert response.get_json() == expected
+    assert client.post("/api/pool").status_code == 405
+    assert client.get("/api/pool?host=working").status_code == 400
+    assert client.get("/api/hosts/status?host=working").get_json()["statuses"]
+    assert stub_ssh == [("working", "canhazgpu status --json")]
+
+
+def test_pool_distinguishes_a_stopped_pool_from_an_absent_pool() -> None:
+    absent: dict[str, object] = {
+        "phase": "absent",
+        "desired_state": None,
+        "revision": None,
+        "requested_signal_bytes": 0,
+        "gpus": 0,
+        "provider": None,
+        "draining_reservations": 0,
+        "devices": [],
+    }
+    stopped = {
+        **absent,
+        "phase": "stopped",
+        "desired_state": "stopped",
+        "revision": 3,
+        "requested_signal_bytes": 512 * 1024**2,
+        "gpus": 1,
+        "provider": "nvidia",
+        "devices": [
+            {
+                "gpu_id": 0,
+                "uuid": "GPU-stopped",
+                "actual_signal_bytes": 0,
+                "ready": False,
+                "observed_at": "2026-12-09T00:00:00Z",
+                "error": None,
+            }
+        ],
+    }
+    snapshots = iter((stopped, absent))
+
+    def local(operation: str, **kwargs: object) -> object:
+        assert operation == "pool_status"
+        return next(snapshots)
+
+    client = create_app(local).test_client()
+    assert b'class="section" id="pool-section"' in client.get("/").data
+    for expected in (stopped, absent):
+        response = client.get("/api/pool?host=localhost")
+        assert response.status_code == 200
+        assert response.get_json() == expected
+
+
 def test_remote_only_mode(stub_ssh: list[tuple[str, str]]) -> None:
     def unavailable(operation: str, **kwargs: object) -> object:
         raise ServiceUnavailable("test service unavailable")
@@ -267,7 +367,7 @@ def test_remote_only_mode(stub_ssh: list[tuple[str, str]]) -> None:
         {"name": "working", "is_local": False}
     ]
     assert client.get("/api/hosts/status").get_json()[0]["host"] == "working"
-    for route in ("/api/status", "/api/queue", "/api/report"):
+    for route in ("/api/status", "/api/queue", "/api/report", "/api/pool"):
         assert client.get(route).status_code == 503
     result = json.loads(
         status_output(
@@ -292,8 +392,20 @@ def test_demo_runs_without_service_or_ssh(stub_ssh: list[tuple[str, str]]) -> No
     client = create_app(
         unavailable, demo=True, remote_hosts=("simulated",)
     ).test_client()
-    assert b"(DEMO)" in client.get("/").data
+    home = client.get("/").data
+    assert b"(DEMO)" in home
+    assert b"Local Pool (Simulated)" in home
     assert len(client.get("/api/status").get_json()) == 8
+    pool = client.get("/api/pool").get_json()
+    assert pool["simulated"] is True
+    assert pool["phase"] == "degraded"
+    failed, ready = pool["devices"][:2]
+    assert ready["actual_signal_bytes"] == pool["requested_signal_bytes"]
+    assert ready["ready"] is True
+    assert failed["actual_signal_bytes"] < pool["requested_signal_bytes"]
+    assert failed["ready"] is False
+    assert "Simulated" in failed["error"]
+    assert client.get("/api/pool?host=simulated").status_code == 400
     assert client.get("/api/queue").get_json()["total_waiting"] == 2
     assert client.get("/api/hosts/status?host=simulated").get_json()["statuses"]
     assert client.get("/api/report?host=simulated&days=7").get_json()["days"] == 7

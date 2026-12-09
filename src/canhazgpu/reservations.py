@@ -10,9 +10,9 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+from .pools import PoolSignals, PoolStatus
 from .providers import (
     GPUObservation,
-    ProviderError,
     choose_provider,
     detected_model,
     observe,
@@ -104,7 +104,10 @@ def _matches_process(expected: Peer, actual: Peer) -> bool:
 
 
 def _available(
-    state: State, request: Request, devices: dict[int, GPUObservation]
+    state: State,
+    request: Request,
+    devices: dict[int, GPUObservation],
+    signals: PoolSignals,
 ) -> list[int]:
     pool = _pool(state)
     return [
@@ -112,6 +115,7 @@ def _available(
         for index in (request.ids or range(pool.count))
         if index not in state.leases
         and index in devices
+        and signals.member_error(state, index, devices[index]) is None
         and (request.force or not devices[index].is_busy(request.threshold))
     ]
 
@@ -211,33 +215,39 @@ def _status(
     threshold: int,
     now: float,
     error: str,
+    signals: PoolSignals,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for index in range(_pool(state).count):
         lease = state.leases.get(index)
         device = devices.get(index)
-        if device is None:
+        blocked = signals.member_error(state, index, device) if lease is None else None
+        if blocked or (
+            device is None and (lease is None or not _pool(state).signal_bytes)
+        ):
             results.append(
                 {
                     "gpu_id": index,
                     "status": "ERROR",
-                    "error": error or f"No current telemetry for GPU {index}",
+                    "error": blocked
+                    or error
+                    or f"No current telemetry for GPU {index}",
                 }
             )
             continue
-        result: dict[str, Any] = {
-            "gpu_id": index,
-            "provider": device.provider,
-            "gpu_model": device.model,
-        }
-        count = len(device.processes)
+        result: dict[str, Any] = {"gpu_id": index}
+        if device is not None:
+            result.update(provider=device.provider, gpu_model=device.model)
+        count = len(device.processes) if device is not None else 0
         processes = "process" if count == 1 else "processes"
         if lease:
             user = lease.label
             if lease.owner.user and user != lease.owner.user:
                 user = f"{lease.owner.user} ({user})"
-            validation = "no usage detected"
-            if device.is_busy(threshold):
+            validation = (
+                "no usage detected" if device is not None else "telemetry unavailable"
+            )
+            if device is not None and device.is_busy(threshold):
                 validation = (
                     f"{device.memory}MB, {count} processes"
                     if count
@@ -256,7 +266,7 @@ def _status(
                 result["last_heartbeat"] = lease.heartbeat
             if lease.expires is not None:
                 result["expiry_time"] = lease.expires
-        elif device.is_busy(threshold):
+        elif device is not None and device.is_busy(threshold):
             result.update(
                 status="UNRESERVED",
                 unreserved_users=sorted({process.user for process in device.processes})
@@ -264,13 +274,14 @@ def _status(
                 process_info=f"{device.memory}MB used by {count} {processes}",
             )
         else:
+            assert device is not None
             result.update(
                 status="AVAILABLE",
                 validation_info=f"[validated: {device.memory}MB used]",
             )
             if index in state.last_released:
                 result["last_released"] = state.last_released[index]
-        model = detected_model(device.processes)
+        model = detected_model(device.processes) if device is not None else None
         if model:
             result["model_info"] = model
         results.append(result)
@@ -325,19 +336,16 @@ class Engine:
         clock: Callable[[], float] = time.time,
         probe: Callable[[str, int], dict[int, GPUObservation]] = observe,
         alive: Callable[[Peer], bool | None] = process_alive,
+        signals: PoolSignals | None = None,
     ) -> None:
         self.store = store
         self.memory_threshold = memory_threshold
         self._clock = clock
-        self._probe = probe
+        self.signals = signals if signals is not None else PoolSignals(store, probe)
         self._alive = alive
 
     def _read_devices(self, pool: Pool) -> tuple[dict[int, GPUObservation], str]:
-        try:
-            observed = self._probe(pool.provider, pool.count)
-        except ProviderError as exc:
-            return {}, str(exc)
-        return observed, ""
+        return self.signals.read_devices(pool)
 
     def _request(self, params: dict[str, Any], peer: Peer, pool: Pool) -> Request:
         ids = _ids(params.get("ids", []))
@@ -412,7 +420,7 @@ class Engine:
     def _advance(
         self, state: State, devices: dict[int, GPUObservation], now: float
     ) -> None:
-        while state.queue:
+        while state.queue and _pool(state).desired_state == "active":
             waiter = _head(state)
             if self._alive(waiter.owner) is not True:
                 return
@@ -420,6 +428,7 @@ class Engine:
             # Recheck even partial cards before issuing the full workload grant.
             if any(
                 index not in devices
+                or self.signals.member_error(state, index, devices[index]) is not None
                 or devices[index].identity != state.leases[index].device
                 or (
                     not waiter.request.force
@@ -429,7 +438,9 @@ class Engine:
             ):
                 return
             needed = waiter.request.size - len(held)
-            selected = sorted(_available(state, waiter.request, devices))[:needed]
+            selected = sorted(_available(state, waiter.request, devices, self.signals))[
+                :needed
+            ]
             if len(selected) == needed:
                 _grant(state, waiter, held + selected, now, devices)
                 continue
@@ -441,7 +452,9 @@ class Engine:
     def tick(self) -> None:
         """Reconcile persistent state and advance the currently eligible waiters."""
         snapshot = self.store.snapshot()
-        if snapshot.pool is None or not (snapshot.leases or snapshot.queue):
+        if snapshot.pool is None or not (
+            snapshot.leases or snapshot.queue or not snapshot.pool.generation
+        ):
             return
         devices: dict[int, GPUObservation] = {}
         if snapshot.queue or any(
@@ -478,14 +491,81 @@ class Engine:
                 for lease in state.leases.values()
             ):
                 raise ReservationError("Managed GPU work is still active")
+            existing = state.pool
+            replacement = Pool(
+                count,
+                provider,
+                generation=uuid4().hex,
+                desired_state=existing.desired_state if existing else "active",
+                signal_bytes=existing.signal_bytes if existing else 0,
+            )
             now = self._clock()
             for waiter in list(state.queue.values()):
                 _finish_wait(state, waiter, "cancelled", now)
             for lease in list(state.leases.values()):
                 _end(state, lease, now)
             state.last_released.clear()
-            state.pool = Pool(count, provider)
+            state.signals.clear()
+            state.pool = replacement
         return {"gpus": count, "provider": provider}
+
+    def _pool_operation(self, method: str, params: dict[str, Any]) -> PoolStatus:
+        if method == "pool_status":
+            return self.signals.status(self.store.snapshot())
+        replacement = None
+        if method == "pool_create":
+            replacement = Pool(
+                _natural(params.get("gpus"), "GPU count", minimum=1),
+                choose_provider(params.get("provider")),
+                generation=uuid4().hex,
+                desired_state="stopped",
+                signal_bytes=_natural(params.get("signal_bytes", 0), "Signal bytes"),
+            )
+        with self.store.transaction() as state:
+            if replacement is not None:
+                if state.pool is not None:
+                    raise ReservationError("GPU pool already exists")
+                state.pool = replacement
+            else:
+                pool = _pool(state)
+                draining = pool.desired_state == "stopped" and (
+                    bool(state.leases) or self.signals.has_resources()
+                )
+                if method == "pool_start":
+                    if draining:
+                        raise ReservationError("GPU pool is still draining")
+                    if pool.desired_state == "stopped":
+                        state.pool = replace(
+                            pool, desired_state="active", revision=pool.revision + 1
+                        )
+                elif method == "pool_stop":
+                    if pool.desired_state == "active":
+                        state.pool = replace(
+                            pool, desired_state="stopped", revision=pool.revision + 1
+                        )
+                        for waiter in list(state.queue.values()):
+                            _finish_wait(
+                                state, waiter, "pool is stopping", self._clock()
+                            )
+                elif method == "pool_set":
+                    if draining:
+                        raise ReservationError("GPU pool is still draining")
+                    size = _natural(params.get("signal_bytes"), "Signal bytes")
+                    if size != pool.signal_bytes:
+                        state.pool = replace(
+                            pool, signal_bytes=size, revision=pool.revision + 1
+                        )
+                elif method == "pool_delete":
+                    if pool.desired_state != "stopped" or draining or state.queue:
+                        raise ReservationError(
+                            "Stop the GPU pool and let its reservations settle before deleting it"
+                        )
+                    state.pool = None
+                    state.signals.clear()
+                    state.last_released.clear()
+                else:
+                    raise ReservationError(f"Unknown pool operation {method!r}")
+        return self.signals.status(self.store.snapshot())
 
     def _waiting_result(self, state: State, waiter: Waiter) -> dict[str, Any]:
         if outcome := state.outcomes.get(waiter.request_id):
@@ -529,6 +609,8 @@ class Engine:
                 ):
                     return _reply(replace(outcome, state="expired", ids=(), grant=""))
                 return _reply(outcome)
+            if pool.desired_state != "active":
+                raise ReservationError("GPU pool is stopped or draining")
             if waiter := state.queue.get(request_id):
                 if not _matches_process(waiter.owner, peer):
                     raise ReservationError("Queue entry is owned by another process")
@@ -545,7 +627,7 @@ class Engine:
             if not devices:
                 raise ReservationError("No GPU telemetry available")
             waiter = Waiter(request_id, peer, request, now, now)
-            free = _available(state, request, devices)
+            free = _available(state, request, devices, self.signals)
             if len(free) >= request.size:
                 if not request.ids:
                     free = _sort_candidates(state, free, request.label)
@@ -666,7 +748,7 @@ class Engine:
                 )
             now = self._clock()
             self._expire(state, devices, now)
-            statuses = _status(state, devices, limit, now, error)
+            statuses = _status(state, devices, limit, now, error, self.signals)
             if method == "status":
                 return statuses
             days = _natural(params.get("days", 30), "Report days", minimum=1)
@@ -688,6 +770,15 @@ class Engine:
         """Apply a service request for an already authenticated peer."""
         if method == "admin":
             return self._admin(params)
+        if method in {
+            "pool_create",
+            "pool_start",
+            "pool_stop",
+            "pool_set",
+            "pool_delete",
+            "pool_status",
+        }:
+            return self._pool_operation(method, params)
         if method == "claim":
             return self._claim(params, peer)
         if method == "cancel":

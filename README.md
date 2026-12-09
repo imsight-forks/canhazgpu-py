@@ -11,7 +11,7 @@ uv tool install canhazgpu-py
 canhazgpu --version
 ```
 
-Start the bundled service once per pool under the operator's account. This example sets up a private pool in a writable directory. Replace `2` with the host's GPU count, or keep it to simulate two GPUs with the fake provider.
+Start the bundled service under the operator's account. This example defines a two-GPU pool in a writable directory and requests a 512 MiB VRAM signal on each GPU. Use `--provider fake` to simulate two GPUs and their signals on a CPU-only host.
 
 ```bash
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/canhazgpu"
@@ -19,11 +19,16 @@ install -d -m 700 "$state_dir"
 canhazgpu service start \
   --socket "$state_dir/control.sock" \
   --db-path "$state_dir/state.sqlite3"
-canhazgpu admin --gpus 2 --provider nvidia
-canhazgpu status --summary
+canhazgpu pool create --gpus 2 --provider nvidia --signal-vram 512MiB
+canhazgpu pool start
+canhazgpu pool status --json
 ```
 
-The service uses SQLite by default and saves its startup settings. The same account can run client commands without repeating the socket flag. Use `canhazgpu service status`, `canhazgpu service restart`, and `canhazgpu service stop` to manage it. Reservations and usage history persist across restarts.
+Creation saves a stopped pool. Starting it requests activation, and `pool status` shows each device's readiness and actual signal bytes. Wait for `active` to confirm all members are ready. Omit `--signal-vram` at creation to start with signals disabled. The service owns the signal allocations independently of client workloads.
+
+Use `pool set --signal-vram 1GiB` to change the signal size or `pool set --signal-vram 0` to disable it. Use `pool stop` to close admission and drain existing reservations. Once `pool status` reports `stopped`, `pool delete` removes the definition and preserves usage history.
+
+The service uses SQLite by default and saves its startup settings. The same account can run client commands without repeating the socket flag. Use `canhazgpu service status`, `canhazgpu service restart`, and `canhazgpu service stop` to manage the daemon separately from the pool. Pool configuration, reservations, and usage history persist across restarts. A running pool's service-owned signals are reestablished after a restart.
 
 ## Run workloads and reserve GPUs
 

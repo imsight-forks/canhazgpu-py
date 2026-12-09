@@ -8,6 +8,7 @@ let statusRefreshInterval;
 let reportRefreshInterval;
 let hostsRefreshInterval;
 let queueRefreshInterval;
+let poolRequest;
 
 // Multi-host state
 const isMultiHost = document.body.dataset.multiHost === 'true';
@@ -74,6 +75,91 @@ async function fetchQueue() {
     } catch (error) {
         console.error('Error fetching queue:', error);
         throw error;
+    }
+}
+
+function setPoolVisible(visible) {
+    document.getElementById('pool-section').classList.toggle('hidden', !visible);
+    if (!visible) poolRequest?.abort();
+}
+
+function formatSignalBytes(bytes) {
+    if (bytes == null) return 'Unknown';
+    const exact = bytes.toLocaleString() + ' B';
+    const mib = 1024 ** 2;
+    const gib = 1024 ** 3;
+    if (bytes >= gib) return (bytes / gib).toLocaleString() + ' GiB (' + exact + ')';
+    if (bytes >= mib) return (bytes / mib).toLocaleString() + ' MiB (' + exact + ')';
+    return exact;
+}
+
+function renderPool(data) {
+    const container = document.getElementById('pool-status');
+    if (data.phase === 'absent') {
+        container.textContent = 'No local pool is configured.';
+        return;
+    }
+
+    const fields = [
+        ['Phase', data.phase],
+        ['Desired state', data.desired_state],
+        ['Policy revision', data.revision],
+        ['Requested signal per GPU', formatSignalBytes(data.requested_signal_bytes)],
+        ['GPUs', data.gpus],
+        ['Provider', data.provider],
+    ];
+    if (data.phase === 'draining') {
+        fields.push(['Reservations draining', data.draining_reservations]);
+    }
+    const summary = fields.map(([label, value]) =>
+        '<div><dt>' + label + '</dt><dd>' + escapeHTML(value ?? 'Unknown') + '</dd></div>'
+    ).join('');
+    const rows = data.devices.map(device => {
+        const timestamp = device.observed_at
+            ? '<time datetime="' + escapeHTML(device.observed_at) + '">' + escapeHTML(device.observed_at) + '</time>'
+            : 'Unknown';
+        return '<tr>' +
+            '<th scope="row">' + escapeHTML(device.gpu_id) + '</th>' +
+            '<td>' + escapeHTML(device.uuid ?? 'Unknown') + '</td>' +
+            '<td>' + escapeHTML(formatSignalBytes(device.actual_signal_bytes)) + '</td>' +
+            '<td>' + (device.ready ? 'Ready' : 'Not ready') + '</td>' +
+            '<td>' + timestamp + '</td>' +
+            '<td>' + escapeHTML(device.error ?? '—') + '</td></tr>';
+    }).join('');
+    const table = rows ? `<div class="pool-table-wrap"><table class="usage-table pool-table">
+        <thead><tr>
+            <th scope="col">GPU</th><th scope="col">UUID</th><th scope="col">Actual signal</th>
+            <th scope="col">Readiness</th><th scope="col">Observed at (UTC)</th><th scope="col">Error</th>
+        </tr></thead><tbody>${rows}</tbody>
+        </table></div>` : '';
+    container.innerHTML = '<dl class="pool-summary">' + summary + '</dl>' + table;
+}
+
+async function refreshPool() {
+    if (document.getElementById('pool-section').classList.contains('hidden')) return;
+    poolRequest?.abort();
+    const controller = new AbortController();
+    poolRequest = controller;
+    const container = document.getElementById('pool-status');
+    const timestamp = document.getElementById('pool-timestamp');
+    container.classList.add('refreshing');
+
+    try {
+        const response = await fetch('/api/pool', {signal: controller.signal});
+        if (!response.ok) throw new Error((await response.text()).trim());
+        const data = await response.json();
+        if (controller.signal.aborted) return;
+        renderPool(data);
+        timestamp.textContent = 'Last updated: ' + formatCompactTime(new Date());
+    } catch (error) {
+        if (controller.signal.aborted) return;
+        container.innerHTML = '<div class="error">Failed to load pool status: ' + escapeHTML(error.message) + '</div>';
+        timestamp.textContent = '';
+    } finally {
+        if (poolRequest === controller) {
+            container.classList.remove('loading', 'refreshing');
+            poolRequest = undefined;
+        }
     }
 }
 
@@ -362,6 +448,7 @@ function selectHost(hostName) {
     document.getElementById('queue-section').classList.remove('hidden');
     document.getElementById('back-to-hosts').classList.remove('hidden');
     document.getElementById('gpu-section-title').textContent = 'GPU Status - ' + hostName;
+    setPoolVisible(hostName === 'localhost');
 
     // Switch from hosts refresh to status/report/queue refresh
     clearInterval(hostsRefreshInterval);
@@ -384,6 +471,7 @@ function showHostsView() {
     document.getElementById('queue-section').classList.add('hidden');
     document.getElementById('back-to-hosts').classList.add('hidden');
     document.getElementById('gpu-section-title').textContent = 'GPU Status';
+    setPoolVisible(false);
 
     // Switch from status/report/queue refresh to hosts refresh
     clearInterval(statusRefreshInterval);
@@ -622,6 +710,7 @@ function renderReport(data) {
 }
 
 async function refreshStatus() {
+    void refreshPool();
     const container = document.getElementById('gpu-status');
     container.classList.add('refreshing');
 

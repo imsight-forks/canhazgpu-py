@@ -20,6 +20,7 @@ redis = pytest.importorskip("redis")
 from canhazgpu.config import Settings
 from canhazgpu.redis_store import RedisStore, RedisStoreError
 from canhazgpu.service import ServiceError, call, restart, start, status, stop
+from canhazgpu.state import SignalObservation
 
 
 @pytest.fixture
@@ -124,6 +125,38 @@ def test_missing_redis_endpoint_reports_selected_address() -> None:
         port = closed_port.getsockname()[1]
         with pytest.raises(RedisStoreError, match=rf"127\.0\.0\.1:{port}/3"):
             RedisStore("127.0.0.1", port, 3)
+
+
+def test_pool_policy_round_trip_and_delete(
+    redis_endpoint: tuple[int, redis.Redis],
+) -> None:
+    port, client = redis_endpoint
+    client.set("canhazgpu:gpu_count", "2")
+    store = RedisStore("127.0.0.1", port, 0)
+    with store.transaction() as state:
+        assert state.pool is not None and state.pool.desired_state == "active"
+        assert state.pool.signal_bytes == 0
+    pool = store.snapshot().pool
+    assert pool is not None and pool.generation
+    desired = replace(pool, revision=1, desired_state="stopped", signal_bytes=512)
+    observation = SignalObservation(pool.generation, 1, "test", "GPU-one", 512, True, 2)
+    with store.transaction() as state:
+        state.pool = desired
+        state.signals[0] = observation
+    recovered = RedisStore("127.0.0.1", port, 0).snapshot()
+    assert recovered.pool == desired
+    assert recovered.signals == {0: observation}
+    assert client.get("canhazgpu:provider") == "nvidia"
+    with store.transaction() as state:
+        state.pool = None
+        state.signals.clear()
+    assert store.snapshot().pool is None
+    assert not client.exists(
+        "canhazgpu:gpu_count",
+        "canhazgpu:provider",
+        "canhazgpu:py:pool",
+        "canhazgpu:py:signals",
+    )
 
 
 def test_go_python_go_cutover(

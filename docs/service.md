@@ -30,3 +30,11 @@ The operator's default launch record is `$XDG_STATE_HOME/canhazgpu/launch.json`,
 `service start` starts a detached process and checks readiness. Add `--foreground` to run under a process manager, or set `--log-path` to capture detached service output. `service stop` settles waiting requests and preserves durable reservations, usage history, and workload ownership. The caller's per-run supervisor continues monitoring the workload. `service restart` replays the recorded flags. Apply explicit overrides on restart to adjust settings for that pool.
 
 A failed connection reports the configured endpoint. Restore that service to resume allocation. When the service restarts, it reconciles surviving jobs and uses device evidence before releasing uncertain ownership.
+
+## VRAM signal driver and ownership
+
+An NVIDIA pool with a nonzero signal needs the installed NVIDIA driver and access to the pool's physical GPU UUIDs through `libcuda.so.1`. Each device must support CUDA virtual memory management. The service loads the library when it first allocates a signal, matches the physical UUID to a visible CUDA device, and uses `cuMemCreate` to hold local VRAM in driver-granularity segments. The allocation needs no CUDA context, CUDA toolkit, PyTorch, or companion service. The fake provider simulates the requested byte count, and a disabled signal needs no CUDA library. AMD pools support only a disabled signal. [CUDA Driver API virtual memory management](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__VA.html)
+
+Signal handles live in the service process. Growth adds segments to the existing signal and shrink releases its excess segments. A failed growth keeps the previous signal and attempts to release newly acquired segments. If the driver rejects a release, the service tracks the outstanding handle for retry. Signal cleanup releases only these handles, leaving allocations owned by clients in place. A service restart can briefly drop the signal while the replacement service establishes its own allocations.
+
+`service status` reports daemon availability. Use `pool status` to verify that the configured signals are ready. The daemon restores the active or draining pool intent after restart and keeps a deliberately stopped pool stopped. Use `pool stop` to drain work and free the signals while keeping the service available.

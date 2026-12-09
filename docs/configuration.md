@@ -25,11 +25,14 @@ The file also accepts a `service` section for these settings. Legacy dotted envi
 
 ## Command settings
 
-Use the keys below under the named command in the file. For environment variables, join the command and key with an underscore, uppercase the result, replace hyphens with underscores, and prepend `CANHAZGPU_`. For example, `reserve.gpu-ids` uses `CANHAZGPU_RESERVE_GPU_IDS`. The legacy `CANHAZGPU_RESERVE.GPU-IDS` spelling works too. Use the corresponding long flag without the command prefix on the CLI.
+Use the keys below under the named command in the file. For environment variables, join the command and key with an underscore, uppercase the result, replace dots and hyphens with underscores, and prepend `CANHAZGPU_`. For example, `reserve.gpu-ids` uses `CANHAZGPU_RESERVE_GPU_IDS`. The legacy `CANHAZGPU_RESERVE.GPU-IDS` spelling works too. Use the corresponding long flag without the command prefix on the CLI.
 
 | Command | Keys |
 | --- | --- |
 | `admin` | `gpus`, `provider`, `force` |
+| `pool.create` | `gpus`, `provider`, `signal-vram` |
+| `pool.set` | `signal-vram` |
+| `pool.status` | `json` |
 | `run` | `gpus`, `gpu-ids`, `timeout`, `note`, `user`, `nonblock`, `wait` |
 | `reserve` | `gpus`, `gpu-ids`, `duration`, `note`, `user`, `nonblock`, `wait`, `force`, `short` |
 | `release` | `gpu-ids` |
@@ -43,4 +46,37 @@ Boolean flags accept values such as `--json=false` and their paired switches suc
 ```bash
 canhazgpu service start --socket /run/canhazgpu/control.sock --memory-threshold 512
 canhazgpu --config ./pool.yaml reserve --gpu-ids 0,1 --duration 30m --short
+```
+
+## Pool settings
+
+Each row applies to a single pool operation.
+
+| Flag | Environment | File key | Default |
+| --- | --- | --- | --- |
+| `--gpus` | `CANHAZGPU_POOL_CREATE_GPUS` | `pool.create.gpus` | Required |
+| `--provider` | `CANHAZGPU_POOL_CREATE_PROVIDER` | `pool.create.provider` | Auto-detected |
+| `--signal-vram` | `CANHAZGPU_POOL_CREATE_SIGNAL_VRAM` | `pool.create.signal-vram` | 0 bytes |
+| `--signal-vram` | `CANHAZGPU_POOL_SET_SIGNAL_VRAM` | `pool.set.signal-vram` | No update value |
+| `--json` | `CANHAZGPU_POOL_STATUS_JSON` | `pool.status.json` | False |
+
+Write a signal size as a byte count or use an explicit unit such as `MB`, `GB`, `MiB`, or `GiB`. For example, `0.5GiB` and `512MiB` both request 536870912 bytes, while `1GB` requests 1000000000 bytes. Fractional bytes round up. Use `0` to disable signals. A nonzero policy requires NVIDIA with compatible driver support, or the fake provider for simulation.
+
+The settings under `pool.create` apply only at creation. Set reads only its own pool settings. Calling `pool set` with no supplied update returns an error. An explicit zero counts as an update.
+
+```yaml
+pool:
+  create:
+    gpus: 4
+    provider: fake
+    signal-vram: 512MiB
+  status:
+    json: true
+```
+
+With this file, the following command overrides the signal size while taking the GPU count and provider from the file. The explicit update value disables the signal.
+
+```bash
+canhazgpu --config ./pool.yaml pool create --signal-vram 1GiB
+canhazgpu pool set --signal-vram 0
 ```

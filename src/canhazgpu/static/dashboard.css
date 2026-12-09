@@ -315,6 +315,28 @@ button:active {
 .usage-table tr:hover {
     background: var(--bg-tertiary);
 }
+.pool-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 32px;
+}
+.pool-summary dt {
+    color: var(--text-secondary);
+    font-size: 0.9em;
+}
+.pool-summary dd {
+    font-weight: 600;
+}
+.pool-table-wrap {
+    overflow-x: auto;
+}
+.pool-table time {
+    white-space: nowrap;
+}
+.pool-table tbody th {
+    color: var(--text-primary);
+    background: none;
+}
 .usage-bar {
     display: inline-block;
     height: 20px;

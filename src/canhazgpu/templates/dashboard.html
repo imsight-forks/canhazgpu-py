@@ -66,6 +66,15 @@
             <div id="gpu-status" class="loading">Loading GPU status...</div>
         </div>
 
+        <section class="section{% if multi_host %} hidden{% endif %}" id="pool-section" aria-labelledby="pool-title">
+            <h2 id="pool-title">Local Pool{% if demo %} (Simulated){% endif %}</h2>
+            <div class="controls">
+                <button type="button" onclick="refreshPool()">↻ Refresh Pool</button>
+                <div class="timestamp" id="pool-timestamp"></div>
+            </div>
+            <div id="pool-status" class="loading">Loading pool status...</div>
+        </section>
+
         <!-- Queue Section -->
         <div class="section{% if multi_host %} hidden{% endif %}" id="queue-section">
             <h2>Reservation Queue</h2>

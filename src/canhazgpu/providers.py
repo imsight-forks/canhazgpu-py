@@ -35,10 +35,11 @@ class GPUObservation:
     model: str
     memory: int
     processes: tuple[GPUProcess, ...] = ()
+    signal_mib: int = 0
 
     def is_busy(self, threshold: int) -> bool:
         """Check whether unreserved memory exceeds the configured threshold."""
-        return self.memory > threshold
+        return self.memory - self.signal_mib > threshold
 
 
 def _run(*command: str) -> str:

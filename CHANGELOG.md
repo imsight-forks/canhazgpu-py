@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0 (2026-12-09)
+
+### Added
+
+- Manage the host GPU pool with `canhazgpu pool create`, `start`, `stop`, `delete`, `set`, and `status`. Stopping the pool drains existing reservations while the service stays available.
+- Hold a configurable VRAM marker on each active NVIDIA pool member. Resize it live with `canhazgpu pool set --signal-vram 512MiB`. The service preserves client allocations and restores the pool's markers on restart.
+- Inspect desired and actual marker sizes, device readiness, and allocation errors in `pool status --json` and the local dashboard.
+
+### Upgrade
+
+Existing pools retain their configuration and reservation history and start with markers disabled. The fake provider simulates markers for testing. AMD pools continue to support GPU reservations with markers disabled.
+
 ## 1.1.3 (2026-12-08)
 
 First Python release, using the same version number as [upstream canhazgpu v1.1.3](https://github.com/russellb/canhazgpu/releases/tag/v1.1.3).

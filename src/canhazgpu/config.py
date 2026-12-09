@@ -7,14 +7,56 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from decimal import ROUND_CEILING, Decimal, localcontext
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
+from .state import MAX_SIGNAL_BYTES
+
 type Value = str | int | bool | tuple[str, ...] | tuple[int, ...] | None
-type Kind = type[str | int | bool] | Literal["ids", "hosts"]
+type Kind = type[str | int | bool] | Literal["ids", "hosts", "size"]
+
+_SIZE_MULTIPLIERS = {
+    "": 1,
+    "b": 1,
+    **{f"{prefix}b": 1000**power for power, prefix in enumerate("kmgtpe", 1)},
+    **{f"{prefix}ib": 1024**power for power, prefix in enumerate("kmgtpe", 1)},
+}
+
+
+def parse_signal_bytes(text: str) -> int:
+    """Convert an explicit VRAM size to a whole byte count rounded upward.
+
+    Parameters
+    ----------
+    text
+        Nonnegative decimal amount with an optional byte unit.
+
+    Returns
+    -------
+    int
+        Requested bytes, bounded by the durable pool record's integer range.
+    """
+    match = re.fullmatch(
+        r"\+?([0-9]+(?:\.[0-9]*)?|\.[0-9]+)\s*([a-z]*)", text.strip().lower()
+    )
+    if match is None or match[2] not in _SIZE_MULTIPLIERS:
+        raise ValueError(
+            f"invalid signal size {text!r}. Use a nonnegative amount such as 0, 512MiB, or 1GB"
+        )
+    multiplier = _SIZE_MULTIPLIERS[match[2]]
+    amount = Decimal(match[1])
+    if amount > MAX_SIGNAL_BYTES:
+        raise ValueError(f"signal size exceeds {MAX_SIGNAL_BYTES} bytes")
+    with localcontext() as context:
+        context.prec = len(match[1]) + len(str(multiplier))
+        byte_count = (amount * multiplier).to_integral_value(rounding=ROUND_CEILING)
+    if byte_count > MAX_SIGNAL_BYTES:
+        raise ValueError(f"signal size exceeds {MAX_SIGNAL_BYTES} bytes")
+    return int(byte_count)
 
 
 @dataclass(frozen=True)
@@ -35,6 +77,14 @@ class Option:
 
     def convert(self, raw: object) -> Value:
         """Decode a value supplied by any configuration source."""
+        if self.kind == "size":
+            if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+                raise ValueError(
+                    f"invalid value for {self.long_flag}: {raw!r}. Use a byte size such as 512MiB"
+                )
+            return parse_signal_bytes(
+                format(Decimal(str(raw)), "f") if isinstance(raw, float) else str(raw)
+            )
         if raw is None:
             return self.default
         try:
@@ -194,6 +244,19 @@ _NONBLOCK = Option(
 _WAIT = Option("wait", ("--wait", "-w"), str, "", "Maximum time to wait for GPUs.")
 _JSON = Option("json_output", ("--json", "-j"), bool, False, "Output JSON.", "json")
 _SELECTION = (_GPU_COUNT, _GPU_IDS, _LABEL, _NOTE, _NONBLOCK, _WAIT)
+_POOL_GPU_COUNT = Option(
+    "gpus", ("--gpus", "-g"), int, 0, "Number of host GPU indices in the pool."
+)
+_POOL_PROVIDER = Option(
+    "provider", ("--provider", "-p"), str, "", "GPU provider (nvidia, amd or fake)."
+)
+_SIGNAL_VRAM = Option(
+    "signal_bytes",
+    ("--signal-vram",),
+    "size",
+    None,
+    "Signal per GPU, for example 512MiB or 0 to disable.",
+)
 
 COMMANDS: dict[str, tuple[Option, ...]] = {
     "admin": (
@@ -249,6 +312,9 @@ COMMANDS: dict[str, tuple[Option, ...]] = {
         Option("port", ("--port", "-p"), int, 8080, "Dashboard listen port."),
         Option("demo", ("--demo",), bool, False, "Show simulated GPU data."),
     ),
+    "pool.create": (_POOL_GPU_COUNT, _POOL_PROVIDER, replace(_SIGNAL_VRAM, default=0)),
+    "pool.set": (_SIGNAL_VRAM,),
+    "pool.status": (_JSON,),
 }
 _SETTINGS = frozenset(field.name for field in fields(Settings))
 

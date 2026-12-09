@@ -20,9 +20,11 @@ _IDLE_MIB = 32
 _ALLOCATION_MIB = 16
 
 
-def _query(kind: str, fields: str) -> list[list[str]]:
+def _query(
+    kind: str, fields: str, *, executable: str = "nvidia-smi"
+) -> list[list[str]]:
     result = subprocess.run(
-        ["nvidia-smi", f"--query-{kind}={fields}", "--format=csv,noheader,nounits"],
+        [executable, f"--query-{kind}={fields}", "--format=csv,noheader,nounits"],
         check=True,
         capture_output=True,
         text=True,
@@ -34,7 +36,12 @@ def _query(kind: str, fields: str) -> list[list[str]]:
     ]
 
 
-def _cuda_worker(directory: Path) -> None:
+def _cuda_worker(
+    directory: Path,
+    *,
+    hold_timeout: float = 25,
+    expected_uuids: tuple[str, ...] | None = None,
+) -> None:
     cuda = ctypes.CDLL("libcuda.so.1")
     cuda.cuInit.argtypes = [ctypes.c_uint]
     cuda.cuDeviceGetCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
@@ -59,17 +66,23 @@ def _cuda_worker(directory: Path) -> None:
     if count.value != 2:
         raise RuntimeError(f"Expected two visible CUDA devices, got {count.value}")
 
-    contexts: list[ctypes.c_void_p] = []
+    devices: list[int] = []
     uuids: list[str] = []
+    for index in range(count.value):
+        device = ctypes.c_int()
+        call("cuDeviceGet", ctypes.byref(device), index)
+        uuid = ctypes.create_string_buffer(16)
+        call("cuDeviceGetUuid", ctypes.byref(uuid), device)
+        devices.append(device.value)
+        uuids.append(f"GPU-{UUID(bytes=uuid.raw)}")
+    if expected_uuids is not None and tuple(uuids) != expected_uuids:
+        raise RuntimeError(f"Unexpected CUDA device UUIDs: {uuids}")
+
+    contexts: list[ctypes.c_void_p] = []
     try:
-        for index in range(count.value):
-            device = ctypes.c_int()
-            call("cuDeviceGet", ctypes.byref(device), index)
-            uuid = ctypes.create_string_buffer(16)
-            call("cuDeviceGetUuid", ctypes.byref(uuid), device)
-            uuids.append(f"GPU-{UUID(bytes=uuid.raw)}")
+        for ordinal in devices:
             context = ctypes.c_void_p()
-            call("cuCtxCreate_v2", ctypes.byref(context), 0, device)
+            call("cuCtxCreate_v2", ctypes.byref(context), 0, ordinal)
             contexts.append(context)
             pointer = ctypes.c_uint64()
             call("cuMemAlloc_v2", ctypes.byref(pointer), _ALLOCATION_MIB * 1024**2)
@@ -86,7 +99,7 @@ def _cuda_worker(directory: Path) -> None:
             encoding="utf-8",
         )
         staged.replace(directory / "ready.json")
-        deadline = time.monotonic() + 25
+        deadline = time.monotonic() + hold_timeout
         while not (directory / "exit").exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError(

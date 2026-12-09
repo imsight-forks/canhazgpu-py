@@ -16,7 +16,18 @@ from redis import Redis
 from redis.client import Pipeline
 from redis.exceptions import RedisError
 
-from .state import History, Lease, Outcome, Peer, Pool, State, Waiter, _decode_record
+from .state import (
+    History,
+    Lease,
+    Outcome,
+    Peer,
+    Pool,
+    SignalObservation,
+    State,
+    Waiter,
+    _decode_record,
+    assign_pool_generation,
+)
 
 _PREFIX = "canhazgpu:"
 _COUNT = _PREFIX + "gpu_count"
@@ -26,6 +37,8 @@ _QUEUE = _PREFIX + "queue"
 _ENTRY = _PREFIX + "queue:entry:"
 _HISTORY = _PREFIX + "usage_history_sorted"
 _OUTCOMES = _PREFIX + "py:outcomes"
+_POOL = _PREFIX + "py:pool"
+_SIGNALS = _PREFIX + "py:signals"
 _GENERATION = _PREFIX + "py:generation"
 _META = "_canhazgpu_py"
 _HISTORY_TTL = 90 * 24 * 3600
@@ -181,6 +194,21 @@ class RedisStore:
         if count is not None:
             provider = cast(str | None, reader.get(_PROVIDER))
             state.pool = Pool(int(count), provider or "nvidia")
+            metadata = cast(str | None, reader.get(_POOL))
+            if metadata:
+                saved = Pool(**json.loads(metadata))
+                if (saved.count, saved.provider) == (
+                    state.pool.count,
+                    state.pool.provider,
+                ):
+                    state.pool = saved
+                    signals = cast(str | None, reader.get(_SIGNALS))
+                    if signals:
+                        state.signals = {
+                            int(index): SignalObservation(**record)
+                            for index, record in json.loads(signals).items()
+                            if record["generation"] == saved.generation
+                        }
             if state.pool.count > 0:
                 keys = [f"{_GPU}{index}" for index in range(state.pool.count)]
                 for index, raw in enumerate(cast(list[str | None], reader.mget(keys))):
@@ -227,9 +255,23 @@ class RedisStore:
     def _save(
         self, writer: Pipeline, before: State, after: State, migrate: bool
     ) -> None:
-        if before.pool != after.pool and after.pool is not None:
-            writer.set(_COUNT, after.pool.count)
-            writer.set(_PROVIDER, after.pool.provider)
+        if before.pool != after.pool:
+            if after.pool is None:
+                writer.delete(_COUNT, _PROVIDER, _POOL, _SIGNALS)
+            else:
+                writer.set(_COUNT, after.pool.count)
+                writer.set(_PROVIDER, after.pool.provider)
+                writer.set(_POOL, json.dumps(asdict(after.pool)))
+        if before.signals != after.signals and after.pool is not None:
+            if after.signals:
+                writer.set(
+                    _SIGNALS,
+                    json.dumps(
+                        {index: asdict(value) for index, value in after.signals.items()}
+                    ),
+                )
+            else:
+                writer.delete(_SIGNALS)
         gpu_ids = (
             set(before.leases)
             | set(before.last_released)
@@ -295,6 +337,7 @@ class RedisStore:
                 previous, legacy = self._load(pipeline)
                 state = copy.deepcopy(previous)
                 yield state
+                assign_pool_generation(state)
                 pipeline.multi()
                 if previous != state or legacy:
                     self._save(pipeline, previous, state, legacy)

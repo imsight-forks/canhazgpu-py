@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import socket
 import time
+from datetime import UTC, datetime
 from typing import cast
 
 import click
@@ -30,6 +31,7 @@ from .remote import RemoteError, remote_report, remote_status
 from .service import ServiceError, ServiceUnavailable
 
 _LOCAL_UNAVAILABLE = "localhost not available (canhazgpu service unavailable)"
+_DEMO_LOCAL_GPUS = 8
 
 
 def _local_available(fetch: Fetch) -> bool:
@@ -43,7 +45,7 @@ def _local_available(fetch: Fetch) -> bool:
 def _demo_status(host: str = "localhost") -> list[DeviceStatus]:
     now = time.time()
     host_offset = sum(ord(char) for char in host) if host != "localhost" else 0
-    count = 4 + host_offset % 5 if host_offset else 8
+    count = 4 + host_offset % 5 if host_offset else _DEMO_LOCAL_GPUS
     names = ("alice", "bob", "charlie", "david", "eve")
     models = (
         ("meta-llama", "Llama-3.1-8B-Instruct"),
@@ -83,6 +85,34 @@ def _demo_status(host: str = "localhost") -> list[DeviceStatus]:
             gpu["model_info"] = {"provider": provider, "model": f"{provider}/{name}"}
         rows.append(gpu)
     return rows
+
+
+def _demo_pool() -> dict[str, object]:
+    requested_bytes = 512 * 1024**2
+    observed_at = datetime.now(UTC).isoformat(timespec="seconds")
+    return {
+        "simulated": True,
+        "phase": "degraded",
+        "desired_state": "active",
+        "revision": 2,
+        "requested_signal_bytes": requested_bytes,
+        "gpus": _DEMO_LOCAL_GPUS,
+        "provider": "nvidia",
+        "draining_reservations": 0,
+        "devices": [
+            {
+                "gpu_id": index,
+                "uuid": None,
+                "actual_signal_bytes": requested_bytes
+                if index
+                else requested_bytes // 2,
+                "ready": index != 0,
+                "observed_at": observed_at,
+                "error": None if index else "Simulated allocation failure",
+            }
+            for index in range(_DEMO_LOCAL_GPUS)
+        ],
+    }
 
 
 def _demo_queue() -> QueueSnapshot:
@@ -155,7 +185,7 @@ def create_app(
     demo: bool = False,
     threshold: int | None = None,
 ) -> Flask:
-    """Expose the reference Web API over a supplied service client.
+    """Expose the dashboard HTTP API over a supplied service client.
 
     Parameters
     ----------
@@ -212,6 +242,17 @@ def create_app(
             return _plain_error(_LOCAL_UNAVAILABLE, 503)
         except ServiceError as exc:
             return _plain_error(f"Failed to get GPU status: {exc}", 500)
+
+    @app.get("/api/pool")
+    def pool_status() -> Response:
+        if request.args.get("host", "") not in ("", "localhost"):
+            return _plain_error("Pool status is available only for localhost", 400)
+        try:
+            return jsonify(_demo_pool() if demo else fetch("pool_status"))
+        except ServiceUnavailable:
+            return _plain_error(_LOCAL_UNAVAILABLE, 503)
+        except ServiceError as exc:
+            return _plain_error(f"Failed to get pool status: {exc}", 500)
 
     @app.get("/api/hosts/status")
     def hosts_status() -> Response:
@@ -302,7 +343,7 @@ def serve(
     port
         Port on which the web server listens.
     demo
-        Display simulated devices, queue, and reports.
+        Display simulated devices, pool, queue, and reports.
     threshold
         Optional memory threshold for local device observations.
     """

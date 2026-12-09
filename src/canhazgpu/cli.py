@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import fields, replace
 from importlib import metadata, resources
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 from click.core import ParameterSource
@@ -25,7 +25,12 @@ from .config import (
     resolve,
 )
 
+if TYPE_CHECKING:
+    from .pools import PoolStatus
+
 type Fetch = Callable[..., Any]
+
+_POOL_OPTIONS = (*COMMANDS["pool.create"], *COMMANDS["pool.status"])
 
 
 def _flag_value(option: click.Option, word: str, value: str) -> str:
@@ -151,6 +156,14 @@ def _resolve(ctx: click.Context, command: str) -> Resolved:
             if name == "remote_hosts":
                 value = (*explicit.get(name, ()), *value)
             explicit[name] = value
+    if command.startswith("pool."):
+        supported = {option.name for option in (*COMMON, *COMMANDS.get(command, ()))}
+        if unused := explicit.keys() - supported:
+            flags = {option.name: option.long_flag for option in _POOL_OPTIONS}
+            options = ", ".join(flags[name] for name in sorted(unused))
+            raise click.UsageError(
+                f"{options} cannot be used with {command.replace('.', ' ')}"
+            )
     return resolve(command, explicit)
 
 
@@ -294,6 +307,77 @@ def _restart(ctx: click.Context, **_: Any) -> None:
     }
     _service_output(
         service.restart(resolved.settings, overrides, config_explicit=selected_file)
+    )
+
+
+@cli.group("pool", cls=_Group)
+@_globals
+@_options(*_POOL_OPTIONS)
+def _pool(**_: Any) -> None:
+    """Configure, activate, and inspect the host GPU pool."""
+
+
+def _echo_pool(snapshot: PoolStatus) -> None:
+    click.echo(f"Pool phase: {snapshot['phase']}")
+    if snapshot["desired_state"] is None:
+        return
+    click.echo(f"Desired state: {snapshot['desired_state']}")
+    click.echo(f"Revision: {snapshot['revision']}")
+    click.echo(f"Members: {snapshot['gpus']} ({snapshot['provider']})")
+    click.echo(f"Requested signal per GPU: {snapshot['requested_signal_bytes']} B")
+    click.echo(f"Draining reservations: {snapshot['draining_reservations']}")
+    for device in snapshot["devices"]:
+        identity = f" ({device['uuid']})" if device["uuid"] else ""
+        actual = device["actual_signal_bytes"]
+        size = "unknown" if actual is None else f"{actual} B"
+        readiness = "ready" if device["ready"] else "not ready"
+        if not device["ready"] and snapshot["desired_state"] == "active":
+            readiness = "pending"
+        if device["error"]:
+            readiness = f"error: {device['error']}"
+        observed = device["observed_at"] or "unobserved"
+        click.echo(
+            f"GPU {device['gpu_id']}{identity}: {size}, {readiness} [{observed}]"
+        )
+    for error in snapshot["cleanup_errors"]:
+        click.echo(f"Signal cleanup error: {error}")
+
+
+def _pool_command(ctx: click.Context, **_: Any) -> None:
+    operation = ctx.info_name
+    assert operation is not None
+    resolved = _resolve(ctx, f"pool.{operation}")
+    params = resolved.params.copy()
+    json_output = params.pop("json_output", False)
+    if operation == "create" and params["gpus"] <= 0:
+        raise click.UsageError("GPU count must be greater than 0")
+    if operation == "set" and "signal_bytes" not in resolved.supplied:
+        raise click.UsageError(
+            "No pool setting provided. Specify --signal-vram or configure pool.set.signal-vram."
+        )
+    snapshot: PoolStatus = _fetch(resolved)(f"pool_{operation}", **params)
+    if json_output:
+        _service_output(dict(snapshot))
+        return
+    if operation != "status":
+        click.echo(f"Pool {operation} accepted.")
+    _echo_pool(snapshot)
+
+
+for _operation, _description in (
+    ("create", "Save a stopped pool definition."),
+    ("start", "Activate the configured pool."),
+    ("set", "Update the requested VRAM signal."),
+    ("status", "Show desired and observed pool state."),
+    ("stop", "Drain reservations and release pool signals."),
+    ("delete", "Delete the stopped pool definition."),
+):
+    _pool.command(_operation, help=_description)(
+        _globals(
+            _options(*COMMANDS.get(f"pool.{_operation}", ()))(
+                click.pass_context(_pool_command)
+            )
+        )
     )
 
 
